@@ -1,37 +1,44 @@
 # Luma
 
-Luma is a Linux x86-64 game engine prototype written in GNU assembly with Intel syntax. Its sample game, Relay, runs a custom assembly program for every pixel. The runtime compiles that program into SPIR-V in memory, profiles its branches, and tests a specialized version on the active OpenGL device.
+Luma is a small x86-64 assembly compiler and game engine prototype. Its first native target is NVIDIA Blackwell SM120, including the desktop GeForce RTX 5080. The encoder writes 128-bit SASS instructions directly from a custom pixel language. The compiler builds and runs offline. It uses the host C runtime for file I/O and OS APIs for device identification or CPU preview.
 
-## Run Relay
+**Hardware status**. The compiler emits raw code and a partially populated launch image. GPU initialization and submission are still missing. All preview pixels come from the x86-64 reference interpreter.
 
-On Debian or Ubuntu, install `build-essential`, `libegl1`, `libgl1`, `libx11-6` and an OpenGL implementation for your device. Mesa's `libgl1-mesa-dri` and `libegl-mesa0` provide software rendering for headless tests.
+## Windows x64
 
-Run from the project root.
+Run in PowerShell at the repository root with MinGW-w64 GCC on PATH. The archive build already includes the executable.
+
+```powershell
+New-Item -ItemType Directory -Force build | Out-Null
+gcc -x assembler '-Wa,--defsym,WINDOWS=1' '-Wl,--image-base,0x400000' -s src/luma.S -o build/luma.exe -lcfgmgr32
+.\build\luma.exe probe
+.\build\luma.exe emit examples/relay.luma build/relay.bin
+.\build\luma.exe pack examples/relay.luma build/relay.img
+.\build\luma.exe frame examples/relay.luma build/relay.ppm
+.\tests\windows.ps1
+```
+
+`probe` reads the Windows Plug and Play device list for the desktop PCI ID 10DE:2C02. Exit codes are 0 for present, 1 for absent and 2 for enumeration failure. The test script checks output hashes, optionally decodes the binary with NVIDIA's `nvdisasm.exe -b SM120`, and runs the PCI check. Device presence and successful disassembly leave hardware execution untested.
+
+## Linux x86-64
+
+Install GCC, GNU Make and the X11 runtime library. Run from the repository root.
 
 ```sh
 make
-./build/luma play
-```
-
-Steer with **WASD** or the **arrow keys**. Collect gold beacons to increase the score in the title bar. Press **Esc** to exit. Relay draws at 480×270 and presents at 960×540 on a 24-bit X11 display.
-
-## Test the compiler
-
-```sh
+./build/luma emit examples/relay.luma build/relay.bin
+./build/luma pack examples/relay.luma build/relay.img
 make test
-./build/luma verify examples/relay.luma
-./build/luma frame examples/relay.luma build/compute.ppm
-./build/luma cpu examples/relay.luma build/reference.ppm
-cmp build/compute.ppm build/reference.ppm
+make play
 ```
 
-`verify` requires OpenGL 4.3 compute and `GL_ARB_gl_spirv`. It checks the profiling and optimized kernels against the scalar interpreter, then changes the game inputs and checks the optimized code again. It exits with an error when compute or specialization fails. The `frame` and `play` commands can fall back to the interpreter. All modes dynamically link EGL, GL, X11 and libc.
+`make windows` cross-compiles with MinGW-w64. The Linux test suite checks deterministic output, parser failures and edge cases. When SM120-capable `nvdisasm` and Python with NumPy are available, it also models the decoded integer operations, predicates and pixel addresses against the reference frame.
 
-Check the **Compute device** line for the actual renderer. Mesa llvmpipe executes the SPIR-V on the CPU. To select a device directly on a headless or multi-GPU host, try `LUMA_EGL_DEVICE=0 ./build/luma verify`. The index refers to EGL device enumeration and can differ from the order reported by other tools.
+`play` presents a CPU preview on a 24-bit X11 display. Steer with WASD or arrow keys, collect gold beacons and press Escape to exit. Both platforms support `frame` (alias `cpu`) to save the first reference frame as PPM.
 
 ## Write a kernel
 
-Save this as `bands.luma` and run `./build/luma play bands.luma`.
+Save this as `bands.luma` and run `./build/luma emit bands.luma build/bands.bin`.
 
 ```asm
 # A moving red gradient with a blue lower half
@@ -59,12 +66,23 @@ Each invocation has 16 zeroed registers (`r0` through `r15`). Read-only inputs a
 
 The parser accepts up to 65,535 bytes, 512 instructions and 32 conditional blocks per kernel. Branches can nest. The language has no loops or user-accessible pointers.
 
-## Runtime and driver coverage
+## Native backend
 
-- `src/language.S` parses source into fixed-size instruction records and implements scalar execution.
-- `src/spirv.S` emits SPIR-V 1.0. The first kernel counts entries to every conditional block. For single assignments reached by 10–90% of the frame, the next kernel uses a select. It also recognizes shift-and-mask pairs that fit a bitfield extract.
-- `src/compute.S` checks the active device's advertised features. When `GL_ARB_gpu_shader_int64` is available, the compiler can combine adjacent `mulhi` and `mul` operations with identical operands into a single wide product. The runtime compares every output word on the first frame before adopting the new program. Instruction selection is limited to encoded rules. Supporting an unfamiliar opcode requires a new lowering rule.
-- `src/drm.S` uses Linux render-node ioctls directly to allocate and map a CPU-visible staging buffer. It handles NVIDIA Nouveau, Intel i915 and Xe, and AMDGPU. Staging uses the first compatible node independently of the compute device, with system RAM as the fallback. NVIDIA's proprietary driver can run the OpenGL compute path with system RAM staging.
-- `src/game.S` owns the loop, input, collision checks, scoring, X11 presentation and PPM export.
+The parser builds fixed-size instruction records. The scalar reference run profiles the first frame, counting pixels that entered each conditional. The SM120 compiler uses these counts to select `SEL` for moves in blocks reached by 10–90% of pixels. It lowers other conditional writes to predicated instructions and saves nested masks in registers. Adjacent multiply and add operations can become `IMAD` when operand aliasing permits. New hardware instructions require explicit encoding rules.
 
-Linux kernel drivers still manage the hardware. The installed OpenGL driver translates SPIR-V into native instructions and handles command submission. Native vendor instruction encoders, independent command queues, and kernel drivers remain future work.
+`emit` writes a raw little-endian stream aligned to 128 bytes in length. The program uses a 15 × 270 grid of 32-thread blocks. Each thread writes one 32-bit word to a 480 × 270 framebuffer. `pack` prefixes this code with an **unbound** Blackwell compute launch template.
+
+| Offset | Contents |
+| --- | --- |
+| 0x000 | 384-byte QMD v5.0 with grid, block, register count and constant buffer size |
+| 0x180 | Padding |
+| 0x200 | Constant buffer 0 (1,024 bytes) |
+| 0x600 | Raw SM120 instructions |
+
+CB0 offsets 0x358 and 0x380 are reserved for the global memory descriptor and framebuffer GPU address. The six words at 0x388 hold tick, player x/y, beacon x/y and score. The program and CB0 GPU virtual addresses, descriptor and framebuffer address remain zero. The CB0 valid bit stays clear until binding.
+
+Direct execution needs a component with exclusive device access to initialize the card and its firmware, create GPU virtual memory mappings and a compute channel, bind the launch image, submit work and check completion. A normal Windows process cannot take control of a display GPU owned by the Windows graphics stack. The current Windows program only enumerates the device and produces offline artifacts. Native Intel and AMD backends remain future work.
+
+- [Blackwell compute descriptor fields](https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/compute/clcec0qmd.h)
+- [NVIDIA compute capabilities](https://developer.nvidia.com/cuda-gpus)
+- [NVIDIA GSP firmware and supported PCI IDs](https://github.com/NVIDIA/open-gpu-kernel-modules)

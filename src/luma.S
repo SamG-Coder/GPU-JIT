@@ -1,8 +1,10 @@
 .intel_syntax noprefix
-# SysV AMD64. Keep the stack aligned at every external call.
+# Internal calls use SysV AMD64 on both targets.
 .macro function name
     .text
+.ifndef WINDOWS
     .type \name, @function
+.endif
 \name:
     push rbp
     mov rbp, rsp
@@ -12,6 +14,22 @@
     push r14
     push r15
     sub rsp, 8
+.endm
+
+# Map up to four integer arguments into Win64 registers and reserve
+# shadow space. All call sites pass volatile arguments in SysV order.
+.macro host target
+.ifdef WINDOWS
+    mov r9, rcx
+    mov r8, rdx
+    mov rdx, rsi
+    mov rcx, rdi
+    sub rsp, 32
+    call \target
+    add rsp, 32
+.else
+    call \target
+.endif
 .endm
 
 .macro return
@@ -29,22 +47,20 @@
 .equ HEIGHT, 270
 .equ PIXELS, WIDTH * HEIGHT
 .equ FRAME_BYTES, PIXELS * 4
-.equ HEADER, 64
 .equ MAX_OPS, 512
 .equ MAX_IF, 32
 .equ IMM, 24
 
 .bss
 .balign 64
-inputs: .zero HEADER * 4
-fallback: .zero FRAME_BYTES
+inputs: .long 0,0,0,0,0,0
+hits: .zero MAX_IF*4
+frame: .zero FRAME_BYTES
 values: .zero 25 * 4
-.data
-frame: .quad fallback
 
 .include "src/language.S"
-.include "src/spirv.S"
-.include "src/compute.S"
-.include "src/drm.S"
+.include "src/sm120.S"
 .include "src/game.S"
+.ifndef WINDOWS
 .section .note.GNU-stack,"",@progbits
+.endif

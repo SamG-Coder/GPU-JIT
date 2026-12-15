@@ -25,8 +25,6 @@
 .section .rodata
 op_names: .asciz "mov","add","sub","mul","and","or","xor","shl","shr","mulhi","iflt","end","out",""
 reg_names: .asciz "r0","r1","r2","r3","r4","r5","r6","r7","r8","r9","r10","r11","r12","r13","r14","r15","x","y","tick","px","py","gx","gy","score",""
-separators: .asciz " \t\r,"
-newline: .asciz "\n"
 mode_read: .asciz "rb"
 parse_error: .asciz "Invalid instruction or block near line %u\n"
 file_error: .asciz "Cannot read kernel (expected 1..65535 bytes of text)"
@@ -65,11 +63,33 @@ lookup:
     ret
 
 token:
-    xor edi, edi
+    mov rdi, [next_token]
 first_token:
-    mov esi, offset separators
-    mov edx, offset next_token
-    jmp strtok_r
+    xor eax, eax
+.Lscan_token:
+    mov dl, [rdi]
+    test dl, dl
+    jz .Ltoken_end
+    cmp dl, ' '
+    je .Ldelimiter
+    cmp dl, ','
+    je .Ldelimiter
+    cmp dl, 9
+    je .Ldelimiter
+    cmp dl, 13
+    je .Ldelimiter
+    test rax, rax
+    cmovz rax, rdi
+    inc rdi
+    jmp .Lscan_token
+.Ldelimiter:
+    mov byte ptr [rdi], 0
+    inc rdi
+    test rax, rax
+    jz .Lscan_token
+.Ltoken_end:
+    mov [next_token], rdi
+    ret
 
 # Return register index in eax and literal in edx. Reject signed values,
 # trailing junk and values wider than a word.
@@ -95,7 +115,11 @@ function operand
 .Lnumber:
     mov rdi, rbx
     mov esi, offset number_end
-    call strtoul
+.ifdef WINDOWS
+    host _strtoui64
+.else
+    host strtoul
+.endif
     mov rcx, [number_end]
     cmp byte ptr [rcx], 0
     jne .Lbad_arg
@@ -111,7 +135,7 @@ function operand
 
 function parse
     mov esi, offset mode_read
-    call fopen
+    host fopen
     test rax, rax
     jz .Lread_fail
     mov rbx, rax
@@ -119,13 +143,13 @@ function parse
     mov edi, offset source
     mov esi, 1
     mov edx, 65536
-    call fread
+    host fread
     mov r12, rax
     mov rdi, rbx
-    call ferror
+    host ferror
     mov r13d, eax
     mov rdi, rbx
-    call fclose
+    host fclose
     test r13d, r13d
     jnz .Lread_fail
     lea eax, [r12-1]
@@ -134,7 +158,7 @@ function parse
     mov edi, offset source
     xor esi, esi
     mov rdx, r12
-    call memchr
+    host memchr
     test rax, rax
     jnz .Lread_fail
     mov qword ptr [next_line], offset source
@@ -142,16 +166,22 @@ function parse
     xor r13d, r13d                  # nesting depth
     xor r14d, r14d                  # saw out
 .Lline:
-    mov edi, offset next_line
-    mov esi, offset newline
-    call strsep
-    test rax, rax
+    mov rbx, [next_line]
+    test rbx, rbx
     jz .Leof
     inc dword ptr [line_number]
-    mov rbx, rax
-    mov rdi, rax
+    mov rdi, rbx
+    mov esi, 10
+    host strchr
+    test rax, rax
+    jz .Llast_line
+    mov byte ptr [rax], 0
+    inc rax
+.Llast_line:
+    mov [next_line], rax
+    mov rdi, rbx
     mov esi, '#'
-    call strchr
+    host strchr
     test rax, rax
     jz .Lstart_token
     mov byte ptr [rax], 0
@@ -240,20 +270,24 @@ function parse
     mov edi, offset parse_error
     mov esi, [line_number]
     xor eax, eax
-    call printf
+    host printf
     mov eax, 1
     return
 .Lread_fail:
     mov edi, offset file_error
-    call puts
+    host puts
     mov eax, 1
     return
 
-# Scalar reference implementation, used for fallback and differential checks.
+# Scalar reference for profiling and the CPU preview.
 .section .rodata
 handlers: .quad .Lstore,.Ladd,.Lsub,.Lmul,.Land,.Lor,.Lxor,.Lshl,.Lshr,.Lmulhi,.Ltest,.Ladvance,.Lpixel
 function reference
-    mov r12, [frame]
+    mov edi, offset hits
+    xor eax, eax
+    mov ecx, MAX_IF
+    rep stosd
+    mov r12d, offset frame
     mov rsi, offset inputs
     mov rdi, offset values+18*4
     mov ecx, 6
@@ -309,7 +343,11 @@ function reference
     jmp .Lstore
 .Ltest:
     cmp edx, ecx
-    jb .Ladvance
+    jae .Lskip_block
+    mov eax, [rsi+SITE]
+    inc dword ptr [hits+rax*4]
+    jmp .Ladvance
+.Lskip_block:
     mov esi, [rsi+AFTER]
     jmp .Lexecute
 .Lstore:

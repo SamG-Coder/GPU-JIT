@@ -3,11 +3,21 @@ set -eu
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 
-./build/luma verify
-./build/luma cpu examples/relay.luma "$dir/cpu.ppm"
-./build/luma frame examples/relay.luma "$dir/compute.ppm" >"$dir/frame.log"
-cmp "$dir/cpu.ppm" "$dir/compute.ppm"
-sha256sum "$dir/cpu.ppm"
+check_kernel() {
+    ./build/luma frame "$1" "$dir/cpu.ppm"
+    ./build/luma emit "$1" "$dir/raw.bin"
+    ./build/luma pack "$1" "$dir/image.bin"
+    dd if="$dir/image.bin" bs=512 skip=3 status=none | cmp - "$dir/raw.bin"
+    if command -v nvdisasm >/dev/null && python3 -c 'import numpy' 2>/dev/null; then
+        python3 tests/check_sass.py "$dir/raw.bin" "$dir/cpu.ppm"
+    fi
+}
+check_kernel examples/relay.luma
+sha256sum -c <<EOF
+c5261bd75004c79f406347042bb11c3154c3500acc9b1004e6c58192df3a088e  $dir/cpu.ppm
+29fcc30e59449cdb4bda25758735b2c583721d68f327fad1317f5eee496f72ad  $dir/raw.bin
+6bd7c918f16bcc8bc90c812b489978154aecc55cb53a726ec2a3bc61548732f0  $dir/image.bin
+EOF
 
 # Cover aliasing, overflow, full-width masks, nesting and predication.
 cat >"$dir/edges.luma" <<'EOF'
@@ -28,10 +38,7 @@ sub r5 r4 0xffffffff
 or r6 r5 score
 out r6
 EOF
-./build/luma verify "$dir/edges.luma" >"$dir/edges.log"
-grep -F 'iflt 0: 64800 / 129600' "$dir/edges.log"
-grep -F 'iflt 1: 43200 / 129600' "$dir/edges.log"
-grep -F 'bitfield extracts=1, selects=1' "$dir/edges.log"
+check_kernel "$dir/edges.luma"
 
 reject() {
     printf '%b\n' "$1" >"$dir/bad.luma"
