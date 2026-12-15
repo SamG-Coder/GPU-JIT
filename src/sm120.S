@@ -1,4 +1,4 @@
-# NVIDIA SM75 and SM120 raw instruction encoder.
+# NVIDIA 128-bit SASS encoder, Volta through Blackwell.
 # 15 x 270 CTAs of 32 threads. CB0 contains a 64-bit framebuffer
 # address followed by six input words at the target's parameter base.
 # R0..15 are virtual registers, R16..23 are inputs, R24:25 is the
@@ -24,9 +24,11 @@
     insn 0x000001e0111f7824, 0x078e0010           # index = y * 480 + x
     insn (0x00000000ff187b82 + (\params << 38)), 0x0a00, LOAD_CONTROL # LDC.64 R24
     insn 0x000000041f187825, 0x078e0018           # IMAD.WIDE.U32 R24, R31, 4, R24
-    .if \descriptor
+    .if \descriptor == 0x358
     # The uniform pipe requires an unused read barrier (7).
     insn 0x00006b00ff0477ac, 0x08000a00, 0x002e1e0000000000 # LDCU.64 UR4, c[0][0x358]
+    .elseif \descriptor
+    insn (0x0000000000047ab9 + (\descriptor << 38)), 0x0a00, 0x002e1e0000000000 # ULDC.64 UR4
     .endif
     .irp index,0,1,2,3,4,5
         .quad 0x00000000ff127b82 + ((\params+8) << 38) + (\index << 40) + (\index << 16), LOAD_CONTROL | 0x800
@@ -40,8 +42,12 @@
 sm75_entry:
     kernel_entry 0x160, 0
 .equ SM75_ENTRY_BYTES, .-sm75_entry
+sm80_entry:
+    kernel_entry 0x160, 0x118
+sm90_entry:
+    kernel_entry 0x210, 0x208
 sm120_entry:
-    kernel_entry 0x380, 1
+    kernel_entry 0x380, 0x358
 .equ SM120_ENTRY_BYTES, .-sm120_entry
 
 # Register-register encodings indexed by Luma opcode. Place a, d and b
@@ -58,15 +64,66 @@ binary_templates:
     insn 0x7819, 0x00011600                  # SHF.R.U32.HI
     insn 0x7227, 0x078e00ff                  # IMAD.HI.U32
 
-sm75_exit:
+.macro kernel_exit sm
+    .if \sm < 80
     insn 0x0000000018007386, 0x0010e900, STORE_CONTROL  # STG.E.SYS [R24], src
+    .else
+    insn 0x0000000018007986, 0x0c101904, STORE_CONTROL  # STG.E with UR4 descriptor
+    .endif
     insn 0x794d, 0x03800000                            # EXIT
+    .if \sm < 90
     insn 0xfffffff000007947, 0x0383ffff, 0x000fc00000000000
-sm120_exit:
-    insn 0x0000000018007986, 0x0c101904, STORE_CONTROL  # STG.E desc[UR4][R24.64], src
-    insn 0x794d, 0x03800000                            # EXIT
+    .else
     insn 0xfffffffc00fc7947, 0x0383ffff, 0x000fc00000000000
+    .endif
+.endm
+sm75_exit:  kernel_exit 75
+sm80_exit:  kernel_exit 80
+sm120_exit: kernel_exit 120
 .equ EXIT_BYTES, .-sm120_exit
+
+# One registry drives CLI lookup, code generation and differential testing.
+.macro all_targets emit_record
+    .irp sm,70,72,75,80,86,87,89,90,100,101,103,120,121
+        \emit_record \sm
+    .endr
+.endm
+.macro target_name sm
+    .asciz "sm\sm"
+.endm
+.macro target_strings sm
+bin\sm: .asciz "relay.sm\sm\().bin"
+report\sm: .asciz "SM\sm: %u bytes, selects=%u, fused multiply-adds=%u\n"
+.endm
+.equ SM_VERSION, 0
+.equ SM_ENTRY, 4
+.equ SM_ENTRY_SIZE, 8
+.equ SM_EXIT, 12
+.equ SM_FILENAME, 16
+.equ SM_REPORT, 20
+.equ SM_STRIDE, 24
+.macro target_record sm
+target\sm:
+    .long \sm
+    .if \sm < 80
+        .long sm75_entry, SM75_ENTRY_BYTES, sm75_exit
+    .elseif \sm < 90
+        .long sm80_entry, SM120_ENTRY_BYTES, sm80_exit
+    .elseif \sm < 100
+        .long sm90_entry, SM120_ENTRY_BYTES, sm120_exit
+    .else
+        .long sm120_entry, SM120_ENTRY_BYTES, sm120_exit
+    .endif
+    .long bin\sm, report\sm
+.endm
+targets:
+    all_targets target_name
+    .byte 0
+    all_targets target_strings
+.balign 4
+profiles:
+    all_targets target_record
+profiles_end:
 
 .bss
 .balign 16
@@ -78,7 +135,8 @@ completion: .zero 8
     .zero 96
 cb0: .zero 1024
 # Two literal loads, one saved predicate and one ALU op per IR record.
-native_code: .zero SM120_ENTRY_BYTES + MAX_OPS*4*16 + EXIT_BYTES + 128
+.equ CODE_CAPACITY, SM120_ENTRY_BYTES + MAX_OPS*4*16 + EXIT_BYTES + 128
+native_code: .zero CODE_CAPACITY
 native_size: .zero 4
 select_count: .zero 4
 fusion_count: .zero 4
@@ -238,18 +296,11 @@ sm_operand:
 .Lreg_ready:
     ret
 
-# edi = SM version selected by the CLI. Both targets share integer lowering.
+# rdi = target profile. The output buffer is reused across targets.
 function compile_sass
-    mov esi, offset sm120_entry
-    mov ecx, offset SM120_ENTRY_BYTES
-    mov eax, offset sm120_exit
-    cmp edi, 75
-    jne .Lcopy_entry
-    mov esi, offset sm75_entry
-    mov ecx, offset SM75_ENTRY_BYTES
-    mov eax, offset sm75_exit
-.Lcopy_entry:
-    mov [rbp-48], rax                       # exit template for this target
+    mov [rbp-48], rdi
+    mov esi, [rdi+SM_ENTRY]
+    mov ecx, [rdi+SM_ENTRY_SIZE]
     mov edi, offset native_code
     rep movsb
     mov r12d, offset ir
@@ -282,6 +333,22 @@ function compile_sass
     cmp ebx, OP_IF
     je .Lcondition
 .Lbinary:
+    # SM70 lacks IMAD.HI. Form the pair in dead thread-ID registers,
+    # then predicate the move to the destination like any other write.
+    cmp ebx, OP_MULHI
+    jne .Lbinary_template
+    mov rax, [rbp-48]
+    cmp dword ptr [rax+SM_VERSION], 70
+    jne .Lbinary_template
+    mov qword ptr [rdi], 0x001a7225         # IMAD.WIDE.U32 R26, a, b, RZ
+    mov [rdi+3], r14b
+    mov [rdi+4], r15b
+    mov rax, ALU_CONTROL | 0x078e00ff
+    mov [rdi+8], rax
+    add rdi, 16
+    mov r14d, 27
+    jmp .Lsimple_move
+.Lbinary_template:
     mov eax, ebx
     shl eax, 4
     mov rdx, [binary_templates+rax]
@@ -387,6 +454,7 @@ function compile_sass
     # subtracted label difference in the destination displacement.
     mov rdx, rdi
     mov rsi, [rbp-48]
+    mov esi, [rsi+SM_EXIT]
     mov ecx, offset EXIT_BYTES
     rep movsb
     mov [rdx+4], r14b

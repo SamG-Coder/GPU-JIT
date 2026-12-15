@@ -1,4 +1,4 @@
-"""Evaluate nvdisasm's SM75 or SM120 listing for the initial game state.
+"""Evaluate nvdisasm's Volta through Blackwell listings for the initial game state.
 
 Optional cross-check with nvdisasm and NumPy. Models integer results for
 this encoder's subset, independently of the Luma IR and instruction bits.
@@ -12,7 +12,8 @@ import numpy as np
 
 
 def check(binary, frame, target="SM120"):
-    params = {"SM75": 0x160, "SM120": 0x380}[target]
+    sm = int(target.removeprefix("SM"))
+    params = 0x160 if sm < 90 else 0x210 if sm == 90 else 0x380
     listing = subprocess.check_output(["nvdisasm", "-b", target, binary], text=True)
     index = np.arange(480 * 270, dtype=np.uint64)
     specials = {"SR_TID.X": index % 32, "SR_CTAID.X": index % 480 // 32, "SR_CTAID.Y": index // 480}
@@ -42,8 +43,9 @@ def check(binary, frame, target="SM120"):
         dst, *src = args.split(", ")
         if op == "S2R":
             result = specials[src[0]]
-        elif op == "LDCU.64":
-            assert target == "SM120" and args == "UR4, c[0x0][0x358]"
+        elif op in ("LDCU.64", "ULDC.64"):
+            descriptor = 0x118 if sm < 90 else 0x208 if sm == 90 else 0x358
+            assert sm >= 80 and args == f"UR4, c[0x0][{descriptor:#x}]"
             descriptor_loaded = True
             continue
         elif op in ("LDC", "LDC.64"):
@@ -59,6 +61,8 @@ def check(binary, frame, target="SM120"):
             result = value(src[0]) * value(src[1]) + value(src[2])
             if op == "IMAD.HI.U32":
                 result >>= np.uint64(32)
+            elif op == "IMAD.WIDE.U32":
+                regs[f"R{int(dst[1:]) + 1}"] = result >> np.uint64(32)
         elif op == "LOP3.LUT":
             assert src[2] == "RZ" and src[4] == "!PT"
             fn = {"0xc0": np.bitwise_and, "0xfc": np.bitwise_or, "0x3c": np.bitwise_xor}[src[3]]
@@ -76,11 +80,13 @@ def check(binary, frame, target="SM120"):
         elif op == "SEL":
             result = np.where(value(src[2]), value(src[0]), value(src[1]))
         elif op in ("STG.E", "STG.E.SYS"):
-            if target == "SM75":
+            if sm < 80:
                 assert op == "STG.E.SYS" and dst == "[R24]"
             else:
-                assert descriptor_loaded and op == "STG.E" and dst == "desc[UR4][R24.64]"
+                assert descriptor_loaded and op == "STG.E"
+                assert dst == ("[R24.64]" if sm < 90 else "desc[UR4][R24.64]")
             np.testing.assert_array_equal(regs["R24"], index * 4)
+            np.testing.assert_array_equal(regs["R25"], 0)
             stored = value(src[0])
             continue
         else:

@@ -3,24 +3,36 @@ set -eu
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 
+sdk=$PWD/build/luma
+targets="70 72 75 80 86 87 89 90 100 101 103 120 121"
+disassembler=
+if command -v nvdisasm >/dev/null && python3 -c 'import numpy' 2>/dev/null; then
+    disassembler=$(nvdisasm --help)
+fi
+
 check_kernel() {
     ./build/luma frame "$1" "$dir/cpu.ppm"
+    ./build/luma verify "$1" >"$dir/verified"
+    for sm in $targets; do
+        grep -qx "SM$sm: 129600 pixels match the 32-bit reference" "$dir/verified"
+        ./build/luma emit --target=sm"$sm" "$1" "$dir/sm$sm.bin"
+        # Only the binary is supplied to the simulator. No PATH or source tree.
+        (cd "$dir" && PATH= "$sdk" simulate --target=sm"$sm" "sm$sm.bin" "sm$sm.ppm")
+        cmp "$dir/sm$sm.ppm" "$dir/cpu.ppm"
+        case "$disassembler" in
+            *"'SM$sm'"*) python3 tests/check_sass.py "$dir/sm$sm.bin" "$dir/cpu.ppm" "SM$sm" ;;
+        esac
+    done
     ./build/luma emit "$1" "$dir/raw.bin"
-    ./build/luma emit --target=sm120 "$1" "$dir/blackwell.bin"
-    cmp "$dir/raw.bin" "$dir/blackwell.bin"
-    ./build/luma emit --target=sm75 "$1" "$dir/t4.bin"
+    cmp "$dir/raw.bin" "$dir/sm120.bin"
     ./build/luma pack "$1" "$dir/image.bin"
     dd if="$dir/image.bin" bs=512 skip=3 status=none | cmp - "$dir/raw.bin"
-    if command -v nvdisasm >/dev/null && python3 -c 'import numpy' 2>/dev/null; then
-        python3 tests/check_sass.py "$dir/raw.bin" "$dir/cpu.ppm"
-        python3 tests/check_sass.py "$dir/t4.bin" "$dir/cpu.ppm" SM75
-    fi
 }
 check_kernel examples/relay.luma
 sha256sum -c <<EOF
 c5261bd75004c79f406347042bb11c3154c3500acc9b1004e6c58192df3a088e  $dir/cpu.ppm
 29fcc30e59449cdb4bda25758735b2c583721d68f327fad1317f5eee496f72ad  $dir/raw.bin
-933765fb786fc829a51f01ff710ba4d49603bc7a12712b1b2043d54d3f5409cb  $dir/t4.bin
+933765fb786fc829a51f01ff710ba4d49603bc7a12712b1b2043d54d3f5409cb  $dir/sm75.bin
 6bd7c918f16bcc8bc90c812b489978154aecc55cb53a726ec2a3bc61548732f0  $dir/image.bin
 EOF
 ./build/luma pack examples/relay.luma "$dir/dispatch.bin" 0x1234567800 0x100001000000 0x0123456789abcdef
@@ -52,8 +64,38 @@ EOF
 check_kernel tests/edges.luma
 sha256sum -c <<EOF
 c5c4543533db697fbcbc7ebd51aa6da4170f5cd071a4fd60843741631bb34d45  $dir/raw.bin
-636261fa49b079229d2bdb62f6c7ec119d45f84427a0ff0325ebb94d144dddab  $dir/t4.bin
+636261fa49b079229d2bdb62f6c7ec119d45f84427a0ff0325ebb94d144dddab  $dir/sm75.bin
 EOF
+
+cp tests/edges.luma "$dir/--draft.luma"
+(cd "$dir" && "$sdk" emit --draft.luma draft.bin)
+cmp "$dir/draft.bin" "$dir/raw.bin"
+
+# Reject mismatched profiles, malformed bodies and truncated streams before
+# opening the output. SM70 and SM75 share a header but differ on IMAD.HI.
+bad_binary() {
+    result=0
+    ./build/luma simulate "$@" "$dir/bad.ppm" >"$dir/errors" || result=$?
+    test "$result" = 1
+    test ! -e "$dir/bad.ppm"
+}
+bad_binary "$dir/sm75.bin"
+bad_binary --target=sm70 "$dir/sm75.bin"
+bad_binary "$dir/image.bin"
+head -c 512 "$dir/raw.bin" >"$dir/short.bin"
+bad_binary "$dir/short.bin"
+cp "$dir/raw.bin" "$dir/corrupt.bin"
+printf '\377' | dd of="$dir/corrupt.bin" bs=1 seek=496 conv=notrunc status=none
+bad_binary "$dir/corrupt.bin"
+
+# Changing a literal in the binary must change the output without recompiling.
+printf 'out 1\n' >"$dir/literal.luma"
+./build/luma emit "$dir/literal.luma" "$dir/literal.bin"
+printf '\002' | dd of="$dir/literal.bin" bs=1 seek=500 conv=notrunc status=none
+printf 'out 2\n' >"$dir/expected.luma"
+./build/luma frame "$dir/expected.luma" "$dir/expected.ppm"
+./build/luma simulate "$dir/literal.bin" "$dir/literal.ppm"
+cmp "$dir/expected.ppm" "$dir/literal.ppm"
 
 result=0
 ./build/luma emit --target=sm99 examples/relay.luma "$dir/bad.bin" >"$dir/errors" || result=$?

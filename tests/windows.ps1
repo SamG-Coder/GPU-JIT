@@ -1,3 +1,4 @@
+param([switch]$Offline)
 $ErrorActionPreference = 'Stop'
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
@@ -24,6 +25,21 @@ try {
     }
     Write-Host "Edge kernel (out r6) SHA256 $hash"
 
+    foreach ($kernel in 'examples/relay.luma', 'tests/edges.luma') {
+        & ./build/luma.exe verify $kernel
+        if ($LASTEXITCODE -ne 0) { throw "Target comparison failed for $kernel" }
+    }
+    foreach ($sm in 75, 120) {
+        $binary = "build/relay.sm$sm.bin"
+        & ./build/luma.exe emit "--target=sm$sm" examples/relay.luma $binary
+        if ($LASTEXITCODE -ne 0) { throw "SM$sm emission failed" }
+        & ./build/luma.exe simulate "--target=sm$sm" $binary build/simulated.ppm
+        if ($LASTEXITCODE -ne 0) { throw "SM$sm simulation failed" }
+        if ((Get-FileHash build/simulated.ppm -Algorithm SHA256).Hash -ne $expected.frame) {
+            throw "SM$sm simulated frame mismatch"
+        }
+    }
+
     & ./build/luma.exe pack examples/relay.luma build/relay.dispatch '0x1234567800' '0x100001000000' '0x0123456789abcdef'
     if ($LASTEXITCODE -ne 0) { throw "Relocation failed with exit $LASTEXITCODE" }
     $hash = (Get-FileHash build/relay.dispatch -Algorithm SHA256).Hash
@@ -40,8 +56,10 @@ try {
         Write-Host 'Skipped optional disassembly (nvdisasm.exe unavailable)'
     }
 
-    & ./build/luma.exe probe
-    if ($LASTEXITCODE -ne 0) { throw "RTX 5080 desktop probe returned $LASTEXITCODE" }
+    if (-not $Offline) {
+        & ./build/luma.exe probe
+        if ($LASTEXITCODE -ne 0) { throw "RTX 5080 desktop probe returned $LASTEXITCODE" }
+    }
 } finally {
     Pop-Location
 }

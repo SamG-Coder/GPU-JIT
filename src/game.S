@@ -9,26 +9,21 @@
 .ifdef WINDOWS
 .include "src/windows.S"
 .section .rodata
-actions: .asciz "probe","frame","cpu","emit","pack",""
+actions: .asciz "probe","frame","cpu","emit","pack","simulate","verify",""
 .else
-actions: .asciz "play","frame","cpu","emit","pack",""
+actions: .asciz "play","frame","cpu","emit","pack","simulate","verify",""
 .endif
 demo: .asciz "examples/relay.luma"
 default_ppm: .asciz "frame.ppm"
-default_bin: .asciz "relay.sm120.bin"
-default_t4: .asciz "relay.sm75.bin"
 target_option: .ascii "--target="
 .equ OPTION_LEN, .-target_option
-targets: .asciz "sm75","sm120",""
 default_image: .asciz "relay.sm120.img"
 .ifdef WINDOWS
 usage: .asciz "Usage: luma [emit|pack|frame|cpu] [kernel.luma] [output] or luma probe"
 .else
 usage: .asciz "Usage: luma [emit|pack|frame|cpu|play] [kernel.luma] [output]"
 .endif
-emit_usage: .asciz "emit [--target=sm75|--target=sm120] [kernel.luma] [output.bin]"
-report: .asciz "SM120: %u bytes, selects=%u, fused multiply-adds=%u\n"
-report_t4: .asciz "SM75: %u bytes, selects=%u, fused multiply-adds=%u\n"
+emit_usage: .asciz "emit [--target=smNN] [kernel.luma] [output.bin]\nsimulate [--target=smNN] kernel.bin [output.ppm]\nverify [kernel.luma]\nSM targets: 70 72 75 80 86 87 89 90 100 101 103 120 (default) 121"
 pack_usage: .asciz "pack kernel.luma output.img [0xIMAGE_VA 0xFRAME_VA 0xDESCRIPTOR]"
 relocated_msg: .asciz "Offline SM120 image relocated. No device submission."
 preview_msg: .asciz "CPU reference preview. Hardware submission unavailable."
@@ -56,41 +51,55 @@ function run
     mov r12d, edi
     mov r13, rsi
     mov ebx, 3
-    mov dword ptr [rbp-48], 120             # default SM target
+    mov qword ptr [rbp-48], offset target120
     mov r14d, offset demo
-    mov r15d, offset default_bin
+    mov r15d, offset bin120
     cmp edi, 1
     je .Lload
     mov rdi, [r13+8]
     mov esi, offset actions
     call lookup
-    cmp eax, 4
+    cmp eax, 6
     ja .Lusage
     mov ebx, eax
+    jne .Lnot_verify
+    cmp r12d, 3
+    ja .Lusage
+    jmp .Largs
+.Lnot_verify:
+    cmp ebx, 4
     jne .Lnot_image
     mov r15d, offset default_image
     jmp .Largs
 .Lnot_image:
+    cmp ebx, 5
+    je .Ltarget_args
     cmp ebx, 3
     jne .Lnot_emit
+.Ltarget_args:
     cmp r12d, 2
-    je .Lload
+    je .Ltarget_ready
     mov rdi, [r13+16]
     mov esi, offset target_option
     mov ecx, offset OPTION_LEN
     repe cmpsb
-    jne .Largs
+    jne .Ltarget_ready
     mov esi, offset targets
     call lookup
-    cmp eax, 1
-    ja .Lusage
+    test eax, eax
+    js .Lusage
     dec r12d
     add r13, 8
-    test eax, eax
-    jnz .Largs
-    mov dword ptr [rbp-48], 75
-    mov r15d, offset default_t4
-    jmp .Largs
+    imul eax, SM_STRIDE
+    add eax, offset profiles
+    mov [rbp-48], rax
+    mov r15d, [rax+SM_FILENAME]
+.Ltarget_ready:
+    cmp ebx, 5
+    jne .Largs
+    cmp r12d, 3
+    jb .Lusage
+    jmp .Limage_args
 .Lnot_emit:
 .ifdef WINDOWS
     test ebx, ebx
@@ -99,8 +108,8 @@ function run
     jne .Lusage
     call probe
     jmp .Lquit
-.Limage_args:
 .endif
+.Limage_args:
     mov r15d, offset default_ppm
 .Largs:
     cmp r12d, 2
@@ -119,26 +128,48 @@ function run
     jz .Lusage
     mov r15, [r13+24]
 .Lload:
-    mov rdi, r14
-    call parse
-    test eax, eax
-    jnz .Lquit
     mov dword ptr [PX], 153
     mov dword ptr [PY], 194
     mov dword ptr [GX], 346
     mov dword ptr [GY], 160
+    mov rdi, r14
+    cmp ebx, 5
+    jne .Lload_text
+    call read_source
+    mov edx, eax
+    mov esi, offset source
+    mov rdi, [rbp-48]
+    call simulate
+    test eax, eax
+    jnz .Lquit
+    mov edi, offset simulated
+    mov rax, [rbp-48]
+    mov esi, [rax+SM_VERSION]
+    xor eax, eax
+    host printf
+    jmp .Lsave_frame
+.Lload_text:
+    call parse
+    test eax, eax
+    jnz .Lquit
     call reference
+    cmp ebx, 6
+    jne .Lrender
+    call verify_targets
+    jmp .Lquit
+.Lrender:
     test ebx, ebx
     jz .Lplay
     cmp ebx, 3
     jae .Lemit
     mov edi, offset preview_msg
     host puts
+.Lsave_frame:
     mov rdi, r15
     call save_ppm
     jmp .Lquit
 .Lemit:
-    mov edi, [rbp-48]
+    mov rdi, [rbp-48]
     call compile_sass
     cmp ebx, 4
     jne .Lreport
@@ -152,11 +183,8 @@ function run
     mov edi, offset relocated_msg
     host puts
 .Lreport:
-    mov edi, offset report
-    cmp dword ptr [rbp-48], 75
-    jne .Lprint_report
-    mov edi, offset report_t4
-.Lprint_report:
+    mov rax, [rbp-48]
+    mov edi, [rax+SM_REPORT]
     mov esi, [native_size]
     mov edx, [select_count]
     mov ecx, [fusion_count]

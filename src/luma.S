@@ -60,6 +60,7 @@ values: .zero 25 * 4
 
 .include "src/language.S"
 .include "src/sm120.S"
+.include "src/simulate.S"
 .include "src/game.S"
 .ifndef WINDOWS
 .section .note.GNU-stack,"",@progbits

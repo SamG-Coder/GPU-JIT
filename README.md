@@ -2,16 +2,16 @@
 
 GPU-JIT is a **GPU JIT driver, library and SDK** in development, written in x86-64 assembly. Its goal is to let applications compile kernels at runtime, specialize them using execution profiles and submit native instructions directly to NVIDIA, Intel and AMD GPUs.
 
-**Luma** is the SDK's assembly language and command-line compiler. It emits 128-bit SASS instructions directly for NVIDIA Turing SM75 (T4) and Blackwell SM120 (desktop GeForce RTX 5080). Compilation uses no graphics API or vendor shader compiler.
+**Luma** is the SDK's assembly language and command-line compiler. It emits 128-bit SASS instructions directly for 13 NVIDIA targets from Volta through Blackwell. You can compile and test raw kernels on an x86-64 CPU without a GPU, OpenGL, a vendor driver or a CUDA installation.
 
 ## What you can use today
 
 | Component | Current capabilities |
 | --- | --- |
 | JIT compiler | Parse Luma kernels, profile branches on the CPU, specialize conditional moves and fuse eligible multiply-add pairs. |
-| Driver | Detect the RTX 5080 on Windows and encode Blackwell launch descriptors, command packets and completion signals offline. T4 support currently covers raw instruction emission. |
+| Driver | Detect the RTX 5080 on Windows and encode SM120 launch descriptors, command packets and completion signals offline. |
 | Library | Use the assembly source for parsing, reference execution and native code generation. A public API for embedding these routines is planned. |
-| SDK | Compile kernels with the `luma` CLI, inspect raw machine code, package launch images and compare decoded instructions with CPU reference output. |
+| SDK | Simulate emitted binaries and compare every 32-bit output word with the CPU reference across all supported targets. |
 
 Direct execution still requires device initialization, memory mapping and queue submission. Intel and AMD backends are planned. [Relay](examples/relay.luma) is a sample kernel used to exercise the toolchain.
 
@@ -24,14 +24,14 @@ Run in PowerShell at the repository root with MinGW-w64 GCC on PATH. The archive
 ```powershell
 New-Item -ItemType Directory -Force build | Out-Null
 gcc -x assembler '-Wa,--defsym,WINDOWS=1' '-Wl,--image-base,0x400000' -s src/luma.S -o build/luma.exe -lcfgmgr32
-.\build\luma.exe probe
+.\build\luma.exe verify
 .\build\luma.exe emit examples/relay.luma build/relay.bin
 .\build\luma.exe pack examples/relay.luma build/relay.img
 .\build\luma.exe frame examples/relay.luma build/relay.ppm
-.\tests\windows.ps1
+.\tests\windows.ps1 -Offline
 ```
 
-`probe` reads the Windows Plug and Play device list for the desktop PCI ID 10DE:2C02. Exit codes are 0 for present, 1 for absent and 2 for enumeration failure. The test script checks output hashes, optionally decodes the binary with NVIDIA's `nvdisasm.exe -b SM120`, and runs the PCI check. Device presence and successful disassembly leave hardware execution untested.
+The Windows script checks both sample kernels across all targets, output hashes, T4 and RTX 5080 simulation and optional SM120 disassembly. Omit `-Offline` to also run `probe`, which reads the Windows Plug and Play device list for the desktop RTX 5080 PCI ID 10DE:2C02. Probe exit codes are 0 for present, 1 for absent and 2 for enumeration failure.
 
 ### Linux x86-64
 
@@ -39,27 +39,40 @@ Install GCC, GNU Make and the X11 runtime library. Run from the repository root.
 
 ```sh
 make
+./build/luma verify
 ./build/luma emit examples/relay.luma build/relay.bin
 ./build/luma pack examples/relay.luma build/relay.img
 make test
 ```
 
-`make windows` cross-compiles with MinGW-w64. The Linux test suite checks deterministic output, parser failures and edge cases. When SM120-capable `nvdisasm` and Python with NumPy are available, it also models the decoded integer operations, predicates and pixel addresses against the reference frame.
+`make windows` cross-compiles with MinGW-w64. The Linux test suite checks deterministic output, parser failures, binary validation and edge cases. When NVIDIA's `nvdisasm` and Python with NumPy are available, it also independently models the disassembled integer operations, predicates and pixel addresses for each target supported by that decoder.
 
-## Target the NVIDIA T4
+## Test kernels before live execution
 
-Use `emit --target=sm75` for Turing. The following commands compile Relay, decode the raw SASS with NVIDIA's disassembler and compare the modeled output to the CPU reference with NumPy. All four commands run offline.
+`luma verify [kernel.luma]` defaults to Relay. It profiles the initial frame once, compiles the kernel for every registered target, then simulates each binary. It compares all 129,600 words, including the upper byte that a PPM discards. A decoding failure or a mismatch returns exit code 1. Mismatches report the target and first differing zero-based pixel index.
+
+`simulate` takes a raw binary directly. Use the same target for emission and simulation. The default is SM120. In PowerShell, replace `./build/luma` with `.\build\luma.exe`.
 
 ```sh
+./build/luma verify tests/edges.luma
 ./build/luma emit --target=sm75 examples/relay.luma build/relay.sm75.bin
-nvdisasm -b SM75 build/relay.sm75.bin > build/relay.sm75.sass
-./build/luma frame examples/relay.luma build/relay.ppm
-python3 tests/check_sass.py build/relay.sm75.bin build/relay.ppm SM75
+./build/luma simulate --target=sm75 build/relay.sm75.bin build/t4.ppm
+./build/luma emit --target=sm120 examples/relay.luma build/relay.sm120.bin
+./build/luma simulate --target=sm120 build/relay.sm120.bin build/rtx5080.ppm
 ```
 
-The T4 kernel expects a 64-bit framebuffer pointer at constant buffer 0 offset `0x160` followed by six 32-bit input words at `0x168`. It writes one pixel per thread with `STG.E.SYS`. Both targets use a 15 × 270 grid of 32-thread blocks.
+| Architecture | Targets | Framebuffer pointer in CB0 | Global descriptor in CB0 |
+| --- | --- | --- | --- |
+| Volta | `sm70`, `sm72` | 0x160 | — |
+| Turing | `sm75` (T4) | 0x160 | — |
+| Ampere | `sm80`, `sm86`, `sm87` | 0x160 | 0x118 |
+| Ada | `sm89` | 0x160 | 0x118 |
+| Hopper | `sm90` | 0x210 | 0x208 |
+| Blackwell | `sm100`, `sm101`, `sm103`, `sm120` (RTX 5080), `sm121` | 0x380 | 0x358 |
 
-For Blackwell, use `emit --target=sm120` or the default `emit`. The `pack` command produces Blackwell images only.
+These are base SM targets with 128-bit instructions in CUDA 12.9's disassembler. The six input words follow the 64-bit framebuffer pointer. Compatible targets can produce identical binaries. SM70 lowers `mulhi` to a wide product and a move of its upper half. The other targets use `IMAD.HI.U32`.
+
+The simulator accepts Luma's raw SASS subset. It validates the fixed entry, store, exit and padding against the selected profile, folds the grid and store into a CPU pixel loop and interprets the variable instruction body from the bytes. It models integer and predicate results for the initial inputs. Instruction timing, scheduling hazards, memory ordering and device submission require hardware tests. The `pack` command produces SM120 launch images only.
 
 ## Compile a kernel
 
@@ -105,7 +118,7 @@ The parser accepts up to 65,535 bytes, 512 instructions and 32 conditional block
 
 ## NVIDIA Blackwell backend
 
-The parser builds fixed-size instruction records. The scalar reference run profiles the first frame, counting pixels that entered each conditional. The SM120 compiler uses these counts to select `SEL` for moves in blocks reached by 10–90% of pixels. It lowers other conditional writes to predicated instructions and saves nested masks in registers. Adjacent multiply and add operations can become `IMAD` when operand aliasing permits. New hardware instructions require explicit encoding rules.
+The parser builds fixed-size instruction records. The scalar reference run profiles the first frame, counting pixels that entered each conditional. The shared compiler uses these counts to select `SEL` for moves in blocks reached by 10–90% of pixels. It lowers other conditional writes to predicated instructions and saves nested masks in registers. Adjacent multiply and add operations can become `IMAD` when operand aliasing permits. New hardware instructions require explicit encoding rules.
 
 `emit` writes a raw little-endian stream aligned to 128 bytes in length. The program uses a 15 × 270 grid of 32-thread blocks. Each thread writes one 32-bit word to a 480 × 270 framebuffer. By default, `pack` prefixes this code with an **unbound** Blackwell compute launch template.
 

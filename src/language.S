@@ -133,11 +133,13 @@ function operand
 .Larg_done:
     return
 
-function parse
+# Read either source text or a raw SASS stream. A full buffer means
+# oversized input. Leave room for the text parser's trailing NUL.
+function read_source
     mov esi, offset mode_read
     host fopen
     test rax, rax
-    jz .Lread_fail
+    jz .Lread_empty
     mov rbx, rax
     mov rcx, rax
     mov edi, offset source
@@ -151,13 +153,22 @@ function parse
     mov rdi, rbx
     host fclose
     test r13d, r13d
-    jnz .Lread_fail
-    lea eax, [r12-1]
-    cmp eax, 65534
-    ja .Lread_fail
+    jnz .Lread_empty
+    cmp r12, 65536
+    jae .Lread_empty
+    mov eax, r12d
+    return
+.Lread_empty:
+    xor eax, eax
+    return
+
+function parse
+    call read_source
+    test eax, eax
+    jz .Lread_fail
+    mov edx, eax
     mov edi, offset source
     xor esi, esi
-    mov rdx, r12
     host memchr
     test rax, rax
     jnz .Lread_fail

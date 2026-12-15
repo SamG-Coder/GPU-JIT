@@ -1,5 +1,4 @@
 /build/
 /frame.ppm
-/relay.sm120.bin
-/relay.sm75.bin
+/relay.sm*.bin
 /relay.sm120.img
