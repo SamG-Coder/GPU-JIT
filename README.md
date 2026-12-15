@@ -1,10 +1,23 @@
-# Luma
+# GPU-JIT
 
-Luma is a small x86-64 assembly compiler and game engine prototype. Its first native target is NVIDIA Blackwell SM120, including the desktop GeForce RTX 5080. The encoder writes 128-bit SASS instructions directly from a custom pixel language. The compiler builds and runs offline. It uses the host C runtime for file I/O and OS APIs for device identification or CPU preview.
+GPU-JIT is a **GPU JIT driver, library and SDK** in development, written in x86-64 assembly. Its goal is to let applications compile kernels at runtime, specialize them using execution profiles and submit native instructions directly to NVIDIA, Intel and AMD GPUs.
 
-**Hardware status**. The compiler emits raw code, a launch image and optional dispatch commands for specified GPU addresses. GPU initialization and submission are still missing. All preview pixels come from the x86-64 reference interpreter.
+**Luma** is the SDK's assembly language and command-line compiler. Its first native backend targets NVIDIA Blackwell SM120, including the desktop GeForce RTX 5080. It emits 128-bit SASS instructions directly, without OpenGL or a vendor shader compiler.
 
-## Windows x64
+## What you can use today
+
+| Component | Current capabilities |
+| --- | --- |
+| JIT compiler | Parse Luma kernels, profile branches on the CPU, specialize conditional moves and fuse eligible multiply-add pairs. |
+| Driver | Detect the RTX 5080 on Windows and encode Blackwell launch descriptors, command packets and completion signals offline. |
+| Library | Use the assembly source for parsing, reference execution and native code generation. A public API for embedding these routines is planned. |
+| SDK | Compile kernels with the `luma` CLI, inspect raw machine code, package launch images and compare decoded instructions with CPU reference output. |
+
+Direct execution still requires device initialization, memory mapping and queue submission. Intel and AMD backends are planned. [Relay](examples/relay.luma) is a sample kernel used to exercise the toolchain.
+
+## Build the SDK
+
+### Windows x64
 
 Run in PowerShell at the repository root with MinGW-w64 GCC on PATH. The archive build already includes the executable. For LLVM-MinGW use `clang` in place of `gcc`. Both builds use the low image base for the assembly's 32-bit absolute addresses.
 
@@ -20,7 +33,7 @@ gcc -x assembler '-Wa,--defsym,WINDOWS=1' '-Wl,--image-base,0x400000' -s src/lum
 
 `probe` reads the Windows Plug and Play device list for the desktop PCI ID 10DE:2C02. Exit codes are 0 for present, 1 for absent and 2 for enumeration failure. The test script checks output hashes, optionally decodes the binary with NVIDIA's `nvdisasm.exe -b SM120`, and runs the PCI check. Device presence and successful disassembly leave hardware execution untested.
 
-## Linux x86-64
+### Linux x86-64
 
 Install GCC, GNU Make and the X11 runtime library. Run from the repository root.
 
@@ -29,16 +42,13 @@ make
 ./build/luma emit examples/relay.luma build/relay.bin
 ./build/luma pack examples/relay.luma build/relay.img
 make test
-make play
 ```
 
 `make windows` cross-compiles with MinGW-w64. The Linux test suite checks deterministic output, parser failures and edge cases. When SM120-capable `nvdisasm` and Python with NumPy are available, it also models the decoded integer operations, predicates and pixel addresses against the reference frame.
 
-`play` presents a CPU preview on a 24-bit X11 display. Steer with WASD or arrow keys, collect gold beacons and press Escape to exit. Both platforms support `frame` (alias `cpu`) to save the first reference frame as PPM.
+## Compile a kernel
 
-## Write a kernel
-
-Save this as `bands.luma` and run `./build/luma emit bands.luma build/bands.bin`.
+Save this as `bands.luma`. Each invocation computes one pixel.
 
 ```asm
 # A moving red gradient with a blue lower half
@@ -51,6 +61,18 @@ iflt 134 y
 end
 out r0
 ```
+
+Run these commands from the repository root. In PowerShell, use `.\build\luma.exe` in place of `./build/luma`.
+
+```sh
+./build/luma emit bands.luma build/bands.bin
+./build/luma pack bands.luma build/bands.img
+./build/luma frame bands.luma build/bands.ppm
+```
+
+`emit` writes raw SM120 instructions. `pack` adds the launch descriptor and constant buffer. `frame` (alias `cpu`) runs the x86-64 reference interpreter and saves a PPM image. To inspect the emitted instructions, run `nvdisasm -b SM120 build/bands.bin` with an SM120-capable version of NVIDIA's disassembler.
+
+### Luma instruction reference
 
 Each invocation has 16 zeroed registers (`r0` through `r15`). Read-only inputs are `x`, `y`, `tick`, player coordinates `px py`, beacon coordinates `gx gy`, and `score`. Values are unsigned 32-bit words. Literals accept decimal and `0x` hexadecimal. Arithmetic wraps modulo 2³². Separate operands with whitespace or commas and start comments with `#`.
 
@@ -66,7 +88,7 @@ Each invocation has 16 zeroed registers (`r0` through `r15`). Read-only inputs a
 
 The parser accepts up to 65,535 bytes, 512 instructions and 32 conditional blocks per kernel. Branches can nest. The language has no loops or user-accessible pointers.
 
-## Native backend
+## NVIDIA Blackwell backend
 
 The parser builds fixed-size instruction records. The scalar reference run profiles the first frame, counting pixels that entered each conditional. The SM120 compiler uses these counts to select `SEL` for moves in blocks reached by 10–90% of pixels. It lowers other conditional writes to predicated instructions and saves nested masks in registers. Adjacent multiply and add operations can become `IMAD` when operand aliasing permits. New hardware instructions require explicit encoding rules.
 
@@ -95,7 +117,15 @@ Use nonzero hexadecimal words with a lowercase `0x` prefix. The image must fit b
 
 Relocation fills the program, prefetch and CB0 addresses, marks CB0 valid and encodes a release of 1 to the completion word. The FIFO entry points to four words that issue `SEND_PCAS_A` and `SEND_SIGNALING_PCAS2_B` on compute subchannel 1. This assumes an initialized channel and mapped memory. The command writes a file only. The Linux tests decode the fields and check layout errors. Hardware behavior remains unverified.
 
-Direct execution needs a component with exclusive device access to initialize the card and its firmware, create GPU virtual memory mappings and a compute channel, bind the launch image, submit work and check completion. A normal Windows process cannot take control of a display GPU owned by the Windows graphics stack. The current Windows program only enumerates the device and produces offline artifacts. Native Intel and AMD backends remain future work.
+Direct execution needs a component with exclusive device access to initialize the card and its firmware, create GPU virtual memory mappings and a compute channel, bind the launch image, submit work and check completion. A normal Windows process cannot take control of a display GPU owned by the Windows graphics stack.
+
+## Relay sample
+
+Relay demonstrates the current pixel kernel interface. Its inputs include a frame counter, player position, beacon position and score. The SDK tests use its first frame to check generated instructions against the CPU reference.
+
+On Linux, run `make play` for an interactive CPU preview on a 24-bit X11 display. Steer with WASD or the arrow keys, collect gold beacons and press Escape to exit.
+
+## Hardware references
 
 - [Blackwell compute descriptor fields](https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/compute/clcec0qmd.h)
 - [Blackwell compute methods](https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/compute/clcec0.h)
