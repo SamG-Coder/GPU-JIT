@@ -1,0 +1,197 @@
+# RELAY / collect the golden beacons on the neon salt flats.
+# r0 is packed 0xRRGGBB. All arithmetic wraps at 32 bits.
+
+# Dusk and stars. Hash the screen address for point lights.
+mul r0 y 0x020000
+add r0 r0 0x211449
+shr r1 y 1
+mul r1 r1 0x0101
+add r0 r0 r1
+iflt 51 y
+  sub r1 y 51
+  mul r1 r1 0x0300
+  add r0 r0 r1
+end
+mul r1 y 480
+add r1 r1 x
+mul r1 r1 0x7feb352d
+shr r2 r1 15
+xor r1 r1 r2
+mulhi r3 r1 0x846ca68b
+mul r1 r1 0x846ca68b
+xor r1 r1 r3
+shr r2 r1 22
+iflt r2 4
+  mov r0 0xf3cafa
+end
+
+# Sun, with scan lines cut out of the lower half.
+sub r1 x 265
+sub r2 y 76
+mul r1 r1 r1
+mul r2 r2 r2
+add r1 r1 r2
+iflt r1 2116
+  and r2 y 7
+  iflt y 70
+    mov r2 7
+  end
+  iflt 1 r2
+    sub r3 y 30
+    mul r3 r3 0x0200
+    sub r0 0xfff59d r3
+  end
+end
+
+# Two layers of jagged ridgelines from folded sawtooth waves.
+add r1 x 51
+and r1 r1 127
+iflt 63 r1
+  sub r1 127 r1
+end
+and r2 x 31
+iflt 15 r2
+  sub r2 31 r2
+end
+shr r1 r1 1
+shr r2 r2 1
+add r1 r1 r2
+add r1 r1 64
+iflt r1 y
+  mul r0 y 0x010001
+  add r0 r0 0x271432
+end
+sub r1 x 19
+and r1 r1 255
+iflt 127 r1
+  sub r1 255 r1
+end
+shr r1 r1 1
+add r1 r1 r2
+add r1 r1 68
+iflt r1 y
+  mov r0 0x28143c
+end
+
+# Skyline, varying heights, sparse lit windows and a rim of light.
+shr r1 x 3
+mul r1 r1 0x63d83595
+shr r2 r1 24
+and r2 r2 31
+add r2 r2 81
+iflt r2 y
+  mov r0 0x120f28
+  and r3 x 3
+  and r4 y 3
+  or r3 r3 r4
+  add r4 r1 y
+  and r4 r4 8
+  or r3 r3 r4
+  iflt r3 1
+    mov r0 0xf67896
+  end
+end
+iflt 111 y
+  mov r0 0xfc758e
+end
+
+# Perspective grid. Sweep a quadratic phase down the floor.
+iflt 113 y
+  sub r1 y 114
+  shr r2 r1 2
+  mul r2 r2 0x010001
+  sub r0 0x361747 r2
+  mul r2 r1 r1
+  shr r2 r2 4
+  sub r2 r2 tick
+  and r2 r2 127
+  shr r3 r1 4
+  add r3 r3 2
+  iflt r2 r3
+    mov r0 0x884483
+  end
+  sub r2 x 240
+  iflt x 240
+    sub r2 240 x
+  end
+  add r3 r1 18
+  mul r4 r3 3
+  sub r5 r2 r4
+  iflt r5 3
+    mov r0 0xf36296
+  end
+  sub r5 r2 r3
+  iflt r5 2
+    mov r0 0xff72b4
+  end
+  shr r3 r3 1
+  sub r5 r2 r3
+  iflt r5 1
+    mov r0 0x9e4caa
+  end
+end
+
+# Pulsing beacon.
+sub r1 x gx
+sub r2 y gy
+mul r3 r1 r1
+mul r4 r2 r2
+add r3 r3 r4
+shr r4 tick 1
+and r4 r4 31
+mul r4 r4 6
+add r4 r4 145
+sub r5 r3 r4
+iflt r5 26
+  mov r0 0xff8860
+end
+iflt r3 100
+  mov r0 0xffab45
+end
+iflt r3 61
+  mov r0 0xfff193
+end
+iflt r3 26
+  mov r0 0xfffcee
+end
+
+# Glider shadow and swept wings.
+sub r1 x px
+iflt x px
+  sub r1 px x
+end
+sub r2 y py
+sub r3 r2 10
+mul r3 r3 r3
+mul r3 r3 14
+mul r4 r1 r1
+add r3 r3 r4
+iflt r3 152
+  mov r0 0x130f29
+end
+add r3 r2 13
+mul r4 r3 3
+shr r4 r4 2
+iflt r3 20
+  iflt r1 r4
+    mov r0 0x4a9edd
+    sub r5 r4 r1
+    iflt r5 3
+      mov r0 0xa4ffff
+    end
+  end
+end
+shr r4 r3 2
+iflt r3 23
+  iflt r1 r4
+    mov r0 0xfaffff
+  end
+end
+sub r3 r2 8
+add r3 r3 r1
+iflt r3 5
+  iflt r1 3
+    mov r0 0x5cffff
+  end
+end
+out r0
