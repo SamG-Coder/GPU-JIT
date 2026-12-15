@@ -18,6 +18,30 @@ c5261bd75004c79f406347042bb11c3154c3500acc9b1004e6c58192df3a088e  $dir/cpu.ppm
 29fcc30e59449cdb4bda25758735b2c583721d68f327fad1317f5eee496f72ad  $dir/raw.bin
 6bd7c918f16bcc8bc90c812b489978154aecc55cb53a726ec2a3bc61548732f0  $dir/image.bin
 EOF
+./build/luma pack examples/relay.luma "$dir/dispatch.bin" 0x1234567800 0x100001000000 0x0123456789abcdef
+if command -v python3 >/dev/null; then
+    python3 tests/check_dispatch.py "$dir/dispatch.bin" "$dir/image.bin"
+fi
+
+# Reject malformed, overlapping and out-of-range placements before opening output.
+bad_layout() {
+    result=0
+    ./build/luma pack examples/relay.luma "$dir/dispatch.bin" "$@" >"$dir/errors" || result=$?
+    test "$result" = 2
+}
+bad_layout 0x1001 0x200000 0x1
+bad_layout 0x1000 0x200001 0x1
+bad_layout 0x1000 0x28fc 0x1
+bad_layout 0x2000 0x1000 0x1
+bad_layout 0xffffffff00 0x200000 0x1
+bad_layout 0x1000 0x1fffffffffffffc 0x1
+bad_layout 0x1000 0x200000 0x10000000000000000
+bad_layout 0x1000 0x200000 0xGG
+bad_layout 0x1000 0x200000 0x0
+bad_layout 0x1000 0x200000
+sha256sum -c <<EOF
+e288575103c9589e5d913ade26abf11a788c431e8c5c9f1b42dc181eb4d11937  $dir/dispatch.bin
+EOF
 
 # Cover aliasing, overflow, full-width masks, nesting and predication.
 cat >"$dir/edges.luma" <<'EOF'

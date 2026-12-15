@@ -23,6 +23,8 @@ usage: .asciz "Usage: luma [emit|pack|frame|cpu] [kernel.luma] [output] or luma 
 usage: .asciz "Usage: luma [emit|pack|frame|cpu|play] [kernel.luma] [output]"
 .endif
 report: .asciz "SM120: %u bytes, selects=%u, fused multiply-adds=%u\n"
+pack_usage: .asciz "pack kernel.luma output.img [0xIMAGE_VA 0xFRAME_VA 0xDESCRIPTOR]"
+relocated_msg: .asciz "Offline SM120 image relocated. No device submission."
 preview_msg: .asciz "CPU reference preview. Hardware submission unavailable."
 write_mode: .asciz "wb"
 ppm_header: .asciz "P6\n%u %u\n255\n"
@@ -81,7 +83,12 @@ function run
     cmp r12d, 3
     je .Lload
     cmp r12d, 4
-    ja .Lusage
+    je .Loutput_path
+    cmp ebx, 4
+    jne .Lusage
+    cmp r12d, 7
+    jne .Lpack_usage
+.Loutput_path:
     test ebx, ebx
     jz .Lusage
     mov r15, [r13+24]
@@ -106,6 +113,18 @@ function run
     jmp .Lquit
 .Lemit:
     call compile_sm120
+    cmp ebx, 4
+    jne .Lreport
+    call build_image
+    cmp r12d, 7
+    jne .Lreport
+    lea rdi, [r13+32]
+    call relocate_image
+    test eax, eax
+    jnz .Lpack_usage
+    mov edi, offset relocated_msg
+    host puts
+.Lreport:
     mov edi, offset report
     mov esi, [native_size]
     mov edx, [select_count]
@@ -129,6 +148,9 @@ function run
 .Lusage:
     mov edi, offset usage
     host puts
+.Lpack_usage:
+    mov edi, offset pack_usage
+    host puts
     mov eax, 2
     return
 
@@ -145,11 +167,8 @@ function save_native
     mov edx, [native_size]
     cmp r15d, 4
     jne .Lsave_data
-    call build_image
     mov edi, offset launch_image
-    mov esi, 1
-    mov edx, [native_size]
-    add edx, native_code-launch_image
+    add edx, offset CODE_OFFSET
     jmp .Lsave_data
 
 function save_ppm

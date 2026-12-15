@@ -37,7 +37,7 @@ function probe
     je .Lmissing
     mov rdi, r13
     mov esi, offset desktop_id
-    mov edx, ID_LENGTH
+    mov edx, offset ID_LENGTH
     host _strnicmp
     test eax, eax
     jz .Lfound

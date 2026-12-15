@@ -57,15 +57,22 @@ exit_code:
 
 .bss
 .balign 16
-# Optional unbound image: NVCEC0 QMD v5.0, padding, CB0, native code.
-# All GPU addresses and the global descriptor stay zero until binding.
-launch_image: .zero 512
+# The 128 bytes after the QMD hold dispatch data for relocated images.
+launch_image: .zero 384
+push_buffer: .zero 16
+fifo_entry: .zero 8
+completion: .zero 8
+    .zero 96
 cb0: .zero 1024
 # Two literal loads, one saved predicate and one ALU op per IR record.
 native_code: .zero ENTRY_BYTES + MAX_OPS*4*16 + EXIT_BYTES + 128
 native_size: .zero 4
 select_count: .zero 4
 fusion_count: .zero 4
+.equ CODE_OFFSET, native_code-launch_image
+.equ CB0_OFFSET, cb0-launch_image
+.equ COMPLETION_OFFSET, completion-launch_image
+.equ PUSH_OFFSET, push_buffer-launch_image
 
 .text
 # Field numbers follow NVIDIA open-gpu-doc classes/compute/clcec0qmd.h.
@@ -91,6 +98,118 @@ function build_image
     rep movsd
     return
 
+# Parse a nonzero 64-bit word in 0x notation. At most 16 hex digits.
+hex_word:
+    xor eax, eax
+    cmp word ptr [rdi], 0x7830
+    jne .Lhex_done
+    mov ecx, 2
+.Lhex_digit:
+    movzx edx, byte ptr [rdi+rcx]
+    test edx, edx
+    jz .Lhex_done
+    cmp ecx, 18
+    jae .Lhex_invalid
+    sub edx, '0'
+    cmp edx, 9
+    jbe .Lhex_append
+    or edx, 32
+    sub edx, 'a'-'0'
+    cmp edx, 5
+    ja .Lhex_invalid
+    add edx, 10
+.Lhex_append:
+    shl rax, 4
+    or rax, rdx
+    inc ecx
+    jmp .Lhex_digit
+.Lhex_invalid:
+    xor eax, eax
+.Lhex_done:
+    ret
+
+# rdi points to image VA, framebuffer VA and opaque global descriptor strings.
+# Encode for an already configured compute subchannel 1. All writes are
+# to the host image. The GPU VAs are data and never host pointers.
+function relocate_image
+    mov rbx, rdi
+    mov rdi, [rbx]
+    call hex_word
+    test rax, rax
+    jz .Lbad_layout
+    test al, al                              # PCAS encodes VA >> 8
+    jnz .Lbad_layout
+    mov r12, rax
+    mov r14d, [native_size]
+    add r14, offset CODE_OFFSET
+    add r14, r12                             # exclusive image end
+    jc .Lbad_layout
+    mov rdx, 1 << 40                         # PCAS / GPFIFO address range
+    cmp r14, rdx
+    ja .Lbad_layout
+
+    mov rdi, [rbx+8]
+    call hex_word
+    test rax, rax
+    jz .Lbad_layout
+    test al, 3
+    jnz .Lbad_layout
+    mov r13, rax
+    add rax, FRAME_BYTES
+    jc .Lbad_layout
+    mov rdx, 1 << 57
+    cmp rax, rdx
+    ja .Lbad_layout
+    cmp rax, r12
+    jbe .Ldisjoint
+    cmp r13, r14
+    jb .Lbad_layout
+.Ldisjoint:
+    mov rdi, [rbx+16]
+    call hex_word
+    test rax, rax
+    jz .Lbad_layout
+    mov [cb0+0x358], rax
+    mov [cb0+0x380], r13
+
+    lea rax, [r12+CODE_OFFSET]
+    shr rax, 4
+    mov [launch_image+128], rax              # PROGRAM_ADDRESS_SHIFTED4
+    shr rax, 4
+    mov [launch_image+236], eax              # PROGRAM_PREFETCH_ADDR_SHIFTED
+    mov eax, [native_size]
+    shr eax, 8
+    shl eax, 21
+    or [launch_image+132], eax               # prefetch whole 256-byte units
+    lea rax, [r12+CB0_OFFSET]
+    shr rax, 6
+    or [launch_image+168], rax               # preserve CB0 size in bits 51..63
+    or byte ptr [launch_image+232], 1
+
+    # QMD release 0 writes 64-bit value 1 after a system memory barrier.
+    mov byte ptr [launch_image+36], 1 | (2 << 1) | (1 << 3)
+    lea rax, [r12+COMPLETION_OFFSET]
+    mov [launch_image+60], rax
+    mov qword ptr [launch_image+68], 1
+
+    # NVC56F DMA_INCR packets with one word each, NVCEC0 compute methods.
+    .equ COMPUTE_PACKET, (1 << 29) | (1 << 16) | (1 << 13)
+    mov dword ptr [push_buffer], COMPUTE_PACKET | (0x2b4 >> 2)
+    mov rax, r12
+    shr rax, 8
+    mov [push_buffer+4], eax                 # SEND_PCAS_A
+    mov dword ptr [push_buffer+8], COMPUTE_PACKET | (0x2c0 >> 2)
+    mov dword ptr [push_buffer+12], 9         # SEND_SIGNALING_PCAS2_B PREFETCH_SCHEDULE
+    lea rax, [r12+PUSH_OFFSET]
+    mov rdx, (4 << 42) | (1 << 41)           # four words, subroutine level
+    or rax, rdx
+    mov [fifo_entry], rax
+    xor eax, eax
+    return
+.Lbad_layout:
+    mov eax, 1
+    return
+
 # eax = register or IMM, edx = literal, ecx = scratch register.
 # Return a physical register in eax, materializing literals as needed.
 sm_operand:
@@ -109,7 +228,8 @@ sm_operand:
 function compile_sm120
     mov edi, offset native_code
     mov esi, offset entry_code
-    mov ecx, ENTRY_BYTES
+    # LLVM's Intel syntax treats label differences as memory without offset.
+    mov ecx, offset ENTRY_BYTES
     rep movsb
     mov r12d, offset ir
     xor r13d, r13d                         # nesting depth
@@ -243,7 +363,7 @@ function compile_sm120
     jmp .Llower
 .Loutput:
     mov esi, offset exit_code
-    mov ecx, EXIT_BYTES
+    mov ecx, offset EXIT_BYTES
     rep movsb
     mov [rdi-EXIT_BYTES+4], r14b
 .Lpad:

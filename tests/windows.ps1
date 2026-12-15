@@ -15,6 +15,14 @@ try {
         Write-Host "$mode SHA256 $hash"
     }
 
+    & ./build/luma.exe pack examples/relay.luma build/relay.dispatch '0x1234567800' '0x100001000000' '0x0123456789abcdef'
+    if ($LASTEXITCODE -ne 0) { throw "Relocation failed with exit $LASTEXITCODE" }
+    $hash = (Get-FileHash build/relay.dispatch -Algorithm SHA256).Hash
+    if ($hash -ne 'e288575103c9589e5d913ade26abf11a788c431e8c5c9f1b42dc181eb4d11937') {
+        throw "Relocated dispatch hash mismatch $hash"
+    }
+    Write-Host "Offline dispatch SHA256 $hash"
+
     if (Get-Command nvdisasm.exe -ErrorAction SilentlyContinue) {
         & nvdisasm.exe -b SM120 build/relay.emit > build/relay.sass
         if ($LASTEXITCODE -ne 0) { throw 'SM120 disassembly failed' }
