@@ -17,7 +17,9 @@ demo: .asciz "examples/relay.luma"
 default_ppm: .asciz "frame.ppm"
 default_bin: .asciz "relay.sm120.bin"
 default_t4: .asciz "relay.sm75.bin"
-targets: .asciz "--target=sm75","--target=sm120",""
+target_option: .ascii "--target="
+.equ OPTION_LEN, .-target_option
+targets: .asciz "sm75","sm120",""
 default_image: .asciz "relay.sm120.img"
 .ifdef WINDOWS
 usage: .asciz "Usage: luma [emit|pack|frame|cpu] [kernel.luma] [output] or luma probe"
@@ -74,7 +76,9 @@ function run
     cmp r12d, 2
     je .Lload
     mov rdi, [r13+16]
-    cmp word ptr [rdi], 0x2d2d
+    mov esi, offset target_option
+    mov ecx, offset OPTION_LEN
+    repe cmpsb
     jne .Largs
     mov esi, offset targets
     call lookup
