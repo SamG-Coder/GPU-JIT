@@ -1,4 +1,4 @@
-"""Evaluate nvdisasm's SM120 listing for the initial game state.
+"""Evaluate nvdisasm's SM75 or SM120 listing for the initial game state.
 
 Optional cross-check with nvdisasm and NumPy. Models integer results for
 this encoder's subset, independently of the Luma IR and instruction bits.
@@ -11,14 +11,16 @@ from pathlib import Path
 import numpy as np
 
 
-def check(binary, frame):
-    listing = subprocess.check_output(["nvdisasm", "-b", "SM120", binary], text=True)
+def check(binary, frame, target="SM120"):
+    params = {"SM75": 0x160, "SM120": 0x380}[target]
+    listing = subprocess.check_output(["nvdisasm", "-b", target, binary], text=True)
     index = np.arange(480 * 270, dtype=np.uint64)
     specials = {"SR_TID.X": index % 32, "SR_CTAID.X": index % 480 // 32, "SR_CTAID.Y": index // 480}
     inputs = [0, 153, 194, 346, 160, 0]
-    constants = {0x380: 0, **{0x388 + i * 4: n for i, n in enumerate(inputs)}}
+    constants = {params: 0, **{params + 8 + i * 4: n for i, n in enumerate(inputs)}}
     regs = {"RZ": np.uint64(0), "PT": True}
     stored = None
+    descriptor_loaded = False
     exited = False
 
     def value(token):
@@ -41,7 +43,8 @@ def check(binary, frame):
         if op == "S2R":
             result = specials[src[0]]
         elif op == "LDCU.64":
-            assert args == "UR4, c[0x0][0x358]"
+            assert target == "SM120" and args == "UR4, c[0x0][0x358]"
+            descriptor_loaded = True
             continue
         elif op in ("LDC", "LDC.64"):
             offset = int(re.findall(r"0x[0-9a-f]+", src[0])[-1], 16)
@@ -49,7 +52,9 @@ def check(binary, frame):
         elif op == "MOV":
             result = value(src[0])
         elif op == "IADD3":
-            result = value(src[2]) + value(src[3]) + value(src[4])
+            # Blackwell listings include two carry predicate destinations.
+            a, b, c = src[-3:]
+            result = value(a) + value(b) + value(c)
         elif op in ("IMAD.U32", "IMAD.WIDE.U32", "IMAD.HI.U32"):
             result = value(src[0]) * value(src[1]) + value(src[2])
             if op == "IMAD.HI.U32":
@@ -70,8 +75,11 @@ def check(binary, frame):
             continue
         elif op == "SEL":
             result = np.where(value(src[2]), value(src[0]), value(src[1]))
-        elif op == "STG.E":
-            assert dst == "desc[UR4][R24.64]"
+        elif op in ("STG.E", "STG.E.SYS"):
+            if target == "SM75":
+                assert op == "STG.E.SYS" and dst == "[R24]"
+            else:
+                assert descriptor_loaded and op == "STG.E" and dst == "desc[UR4][R24.64]"
             np.testing.assert_array_equal(regs["R24"], index * 4)
             stored = value(src[0])
             continue
@@ -85,7 +93,7 @@ def check(binary, frame):
     rgb = np.frombuffer(Path(frame).read_bytes().split(b"\n", 3)[3], dtype=np.uint8)
     expected = rgb.reshape(-1, 3).astype(np.uint64) @ np.array([65536, 256, 1], dtype=np.uint64)
     np.testing.assert_array_equal(stored & np.uint64(0xffffff), expected)
-    print("Decoded SM120 program matches all 129600 reference pixels and addresses")
+    print(f"Decoded {target} program matches all 129600 reference pixels and addresses")
 
 
 if __name__ == "__main__":

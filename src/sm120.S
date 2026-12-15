@@ -1,6 +1,6 @@
-# NVIDIA Blackwell SM120 raw instruction encoder.
-# 15 x 270 CTAs of 32 threads. CB0 contains the global descriptor at
-# 0x358, a 64-bit framebuffer address at 0x380, then six game words.
+# NVIDIA SM75 and SM120 raw instruction encoder.
+# 15 x 270 CTAs of 32 threads. CB0 contains a 64-bit framebuffer
+# address followed by six input words at the target's parameter base.
 # R0..15 are virtual registers, R16..23 are inputs, R24:25 is the
 # output pointer. R26..31 are scratch. R32..62 hold outer predicates.
 #
@@ -16,24 +16,33 @@
 .macro insn low, high, control=ALU_CONTROL
     .quad \low, (\high | \control)
 .endm
-entry_code:
+.macro kernel_entry params, descriptor
     insn 0x00000000001a7919, 0x2100, LOAD_CONTROL  # S2R R26, SR_TID.X
     insn 0x00000000001b7919, 0x2500, LOAD_CONTROL  # S2R R27, SR_CTAID.X
     insn 0x0000000000117919, 0x2600, LOAD_CONTROL  # S2R R17, SR_CTAID.Y
     insn 0x000000201b107824, 0x078e001a           # x = R27 * 32 + R26
     insn 0x000001e0111f7824, 0x078e0010           # index = y * 480 + x
-    insn 0x0000e000ff187b82, 0x0a00, LOAD_CONTROL # LDC.64 R24, c[0][0x380]
+    insn (0x00000000ff187b82 + (\params << 38)), 0x0a00, LOAD_CONTROL # LDC.64 R24
     insn 0x000000041f187825, 0x078e0018           # IMAD.WIDE.U32 R24, R31, 4, R24
+    .if \descriptor
     # The uniform pipe requires an unused read barrier (7).
     insn 0x00006b00ff0477ac, 0x08000a00, 0x002e1e0000000000 # LDCU.64 UR4, c[0][0x358]
+    .endif
     .irp index,0,1,2,3,4,5
-        .quad 0x0000e200ff127b82 + (\index << 40) + (\index << 16), LOAD_CONTROL | 0x800
+        .quad 0x00000000ff127b82 + ((\params+8) << 38) + (\index << 40) + (\index << 16), LOAD_CONTROL | 0x800
     .endr
     insn 0x00000001001e7802, 0x0f00               # MOV R30, 1
     .irp reg,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         .quad 0x000000ff00007202 + (\reg << 16), ALU_CONTROL | 0x0f00
     .endr
-.equ ENTRY_BYTES, .-entry_code
+.endm
+
+sm75_entry:
+    kernel_entry 0x160, 0
+.equ SM75_ENTRY_BYTES, .-sm75_entry
+sm120_entry:
+    kernel_entry 0x380, 1
+.equ SM120_ENTRY_BYTES, .-sm120_entry
 
 # Register-register encodings indexed by Luma opcode. Place a, d and b
 # in bytes 3, 2 and 4 respectively. Subtraction negates b using bit 63.
@@ -49,11 +58,15 @@ binary_templates:
     insn 0x7819, 0x00011600                  # SHF.R.U32.HI
     insn 0x7227, 0x078e00ff                  # IMAD.HI.U32
 
-exit_code:
+sm75_exit:
+    insn 0x0000000018007386, 0x0010e900, STORE_CONTROL  # STG.E.SYS [R24], src
+    insn 0x794d, 0x03800000                            # EXIT
+    insn 0xfffffff000007947, 0x0383ffff, 0x000fc00000000000
+sm120_exit:
     insn 0x0000000018007986, 0x0c101904, STORE_CONTROL  # STG.E desc[UR4][R24.64], src
     insn 0x794d, 0x03800000                            # EXIT
     insn 0xfffffffc00fc7947, 0x0383ffff, 0x000fc00000000000
-.equ EXIT_BYTES, .-exit_code
+.equ EXIT_BYTES, .-sm120_exit
 
 .bss
 .balign 16
@@ -65,7 +78,7 @@ completion: .zero 8
     .zero 96
 cb0: .zero 1024
 # Two literal loads, one saved predicate and one ALU op per IR record.
-native_code: .zero ENTRY_BYTES + MAX_OPS*4*16 + EXIT_BYTES + 128
+native_code: .zero SM120_ENTRY_BYTES + MAX_OPS*4*16 + EXIT_BYTES + 128
 native_size: .zero 4
 select_count: .zero 4
 fusion_count: .zero 4
@@ -225,11 +238,19 @@ sm_operand:
 .Lreg_ready:
     ret
 
-function compile_sm120
+# edi = SM version selected by the CLI. Both targets share integer lowering.
+function compile_sass
+    mov esi, offset sm120_entry
+    mov ecx, offset SM120_ENTRY_BYTES
+    mov eax, offset sm120_exit
+    cmp edi, 75
+    jne .Lcopy_entry
+    mov esi, offset sm75_entry
+    mov ecx, offset SM75_ENTRY_BYTES
+    mov eax, offset sm75_exit
+.Lcopy_entry:
+    mov [rbp-48], rax                       # exit template for this target
     mov edi, offset native_code
-    mov esi, offset entry_code
-    # LLVM's Intel syntax treats label differences as memory without offset.
-    mov ecx, offset ENTRY_BYTES
     rep movsb
     mov r12d, offset ir
     xor r13d, r13d                         # nesting depth
@@ -365,7 +386,7 @@ function compile_sm120
     # Keep the STG address across the copy. LLVM can misassemble a
     # subtracted label difference in the destination displacement.
     mov rdx, rdi
-    mov esi, offset exit_code
+    mov rsi, [rbp-48]
     mov ecx, offset EXIT_BYTES
     rep movsb
     mov [rdx+4], r14b

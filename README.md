@@ -2,14 +2,14 @@
 
 GPU-JIT is a **GPU JIT driver, library and SDK** in development, written in x86-64 assembly. Its goal is to let applications compile kernels at runtime, specialize them using execution profiles and submit native instructions directly to NVIDIA, Intel and AMD GPUs.
 
-**Luma** is the SDK's assembly language and command-line compiler. Its first native backend targets NVIDIA Blackwell SM120, including the desktop GeForce RTX 5080. It emits 128-bit SASS instructions directly, without OpenGL or a vendor shader compiler.
+**Luma** is the SDK's assembly language and command-line compiler. It emits 128-bit SASS instructions directly for NVIDIA Turing SM75 (T4) and Blackwell SM120 (desktop GeForce RTX 5080). Compilation uses no graphics API or vendor shader compiler.
 
 ## What you can use today
 
 | Component | Current capabilities |
 | --- | --- |
 | JIT compiler | Parse Luma kernels, profile branches on the CPU, specialize conditional moves and fuse eligible multiply-add pairs. |
-| Driver | Detect the RTX 5080 on Windows and encode Blackwell launch descriptors, command packets and completion signals offline. |
+| Driver | Detect the RTX 5080 on Windows and encode Blackwell launch descriptors, command packets and completion signals offline. T4 support currently covers raw instruction emission. |
 | Library | Use the assembly source for parsing, reference execution and native code generation. A public API for embedding these routines is planned. |
 | SDK | Compile kernels with the `luma` CLI, inspect raw machine code, package launch images and compare decoded instructions with CPU reference output. |
 
@@ -46,6 +46,21 @@ make test
 
 `make windows` cross-compiles with MinGW-w64. The Linux test suite checks deterministic output, parser failures and edge cases. When SM120-capable `nvdisasm` and Python with NumPy are available, it also models the decoded integer operations, predicates and pixel addresses against the reference frame.
 
+## Target the NVIDIA T4
+
+Use `emit --target=sm75` for Turing. The following commands compile Relay, decode the raw SASS with NVIDIA's disassembler and compare the modeled output to the CPU reference with NumPy. All four commands run offline.
+
+```sh
+./build/luma emit --target=sm75 examples/relay.luma build/relay.sm75.bin
+nvdisasm -b SM75 build/relay.sm75.bin > build/relay.sm75.sass
+./build/luma frame examples/relay.luma build/relay.ppm
+python3 tests/check_sass.py build/relay.sm75.bin build/relay.ppm SM75
+```
+
+The T4 kernel expects a 64-bit framebuffer pointer at constant buffer 0 offset `0x160` followed by six 32-bit input words at `0x168`. It writes one pixel per thread with `STG.E.SYS`. Both targets use a 15 × 270 grid of 32-thread blocks.
+
+For Blackwell, use `emit --target=sm120` or the default `emit`. The `pack` command produces Blackwell images only.
+
 ## Compile a kernel
 
 Save this as `bands.luma`. Each invocation computes one pixel.
@@ -70,7 +85,7 @@ Run these commands from the repository root. In PowerShell, use `.\build\luma.ex
 ./build/luma frame bands.luma build/bands.ppm
 ```
 
-`emit` writes raw SM120 instructions. `pack` adds the launch descriptor and constant buffer. `frame` (alias `cpu`) runs the x86-64 reference interpreter and saves a PPM image. To inspect the emitted instructions, run `nvdisasm -b SM120 build/bands.bin` with an SM120-capable version of NVIDIA's disassembler.
+These commands use the default SM120 target. `emit` writes raw instructions. `pack` adds the launch descriptor and constant buffer. `frame` (alias `cpu`) runs the x86-64 reference interpreter and saves a PPM image. To inspect the emitted instructions, run `nvdisasm -b SM120 build/bands.bin` with an SM120-capable version of NVIDIA's disassembler.
 
 ### Luma instruction reference
 

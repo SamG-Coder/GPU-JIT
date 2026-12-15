@@ -16,13 +16,17 @@ actions: .asciz "play","frame","cpu","emit","pack",""
 demo: .asciz "examples/relay.luma"
 default_ppm: .asciz "frame.ppm"
 default_bin: .asciz "relay.sm120.bin"
+default_t4: .asciz "relay.sm75.bin"
+targets: .asciz "--target=sm75","--target=sm120",""
 default_image: .asciz "relay.sm120.img"
 .ifdef WINDOWS
 usage: .asciz "Usage: luma [emit|pack|frame|cpu] [kernel.luma] [output] or luma probe"
 .else
 usage: .asciz "Usage: luma [emit|pack|frame|cpu|play] [kernel.luma] [output]"
 .endif
+emit_usage: .asciz "emit [--target=sm75|--target=sm120] [kernel.luma] [output.bin]"
 report: .asciz "SM120: %u bytes, selects=%u, fused multiply-adds=%u\n"
+report_t4: .asciz "SM75: %u bytes, selects=%u, fused multiply-adds=%u\n"
 pack_usage: .asciz "pack kernel.luma output.img [0xIMAGE_VA 0xFRAME_VA 0xDESCRIPTOR]"
 relocated_msg: .asciz "Offline SM120 image relocated. No device submission."
 preview_msg: .asciz "CPU reference preview. Hardware submission unavailable."
@@ -50,6 +54,7 @@ function run
     mov r12d, edi
     mov r13, rsi
     mov ebx, 3
+    mov dword ptr [rbp-48], 120             # default SM target
     mov r14d, offset demo
     mov r15d, offset default_bin
     cmp edi, 1
@@ -65,7 +70,24 @@ function run
     jmp .Largs
 .Lnot_image:
     cmp ebx, 3
-    je .Largs
+    jne .Lnot_emit
+    cmp r12d, 2
+    je .Lload
+    mov rdi, [r13+16]
+    cmp word ptr [rdi], 0x2d2d
+    jne .Largs
+    mov esi, offset targets
+    call lookup
+    cmp eax, 1
+    ja .Lusage
+    dec r12d
+    add r13, 8
+    test eax, eax
+    jnz .Largs
+    mov dword ptr [rbp-48], 75
+    mov r15d, offset default_t4
+    jmp .Largs
+.Lnot_emit:
 .ifdef WINDOWS
     test ebx, ebx
     jnz .Limage_args
@@ -112,7 +134,8 @@ function run
     call save_ppm
     jmp .Lquit
 .Lemit:
-    call compile_sm120
+    mov edi, [rbp-48]
+    call compile_sass
     cmp ebx, 4
     jne .Lreport
     call build_image
@@ -126,6 +149,10 @@ function run
     host puts
 .Lreport:
     mov edi, offset report
+    cmp dword ptr [rbp-48], 75
+    jne .Lprint_report
+    mov edi, offset report_t4
+.Lprint_report:
     mov esi, [native_size]
     mov edx, [select_count]
     mov ecx, [fusion_count]
@@ -147,6 +174,8 @@ function run
     return
 .Lusage:
     mov edi, offset usage
+    host puts
+    mov edi, offset emit_usage
     host puts
 .Lpack_usage:
     mov edi, offset pack_usage
