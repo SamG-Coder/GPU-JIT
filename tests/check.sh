@@ -3,35 +3,51 @@ set -eu
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 
-./build/luma verify
-./build/luma cpu examples/relay.luma "$dir/cpu.ppm"
-./build/luma frame examples/relay.luma "$dir/compute.ppm" >"$dir/frame.log"
-cmp "$dir/cpu.ppm" "$dir/compute.ppm"
-sha256sum "$dir/cpu.ppm"
+check_kernel() {
+    ./build/luma frame "$1" "$dir/cpu.ppm"
+    ./build/luma emit "$1" "$dir/raw.bin"
+    ./build/luma pack "$1" "$dir/image.bin"
+    dd if="$dir/image.bin" bs=512 skip=3 status=none | cmp - "$dir/raw.bin"
+    if command -v nvdisasm >/dev/null && python3 -c 'import numpy' 2>/dev/null; then
+        python3 tests/check_sass.py "$dir/raw.bin" "$dir/cpu.ppm"
+    fi
+}
+check_kernel examples/relay.luma
+sha256sum -c <<EOF
+c5261bd75004c79f406347042bb11c3154c3500acc9b1004e6c58192df3a088e  $dir/cpu.ppm
+29fcc30e59449cdb4bda25758735b2c583721d68f327fad1317f5eee496f72ad  $dir/raw.bin
+6bd7c918f16bcc8bc90c812b489978154aecc55cb53a726ec2a3bc61548732f0  $dir/image.bin
+EOF
+./build/luma pack examples/relay.luma "$dir/dispatch.bin" 0x1234567800 0x100001000000 0x0123456789abcdef
+if command -v python3 >/dev/null; then
+    python3 tests/check_dispatch.py "$dir/dispatch.bin" "$dir/image.bin"
+fi
+
+# Reject malformed, overlapping and out-of-range placements before opening output.
+bad_layout() {
+    result=0
+    ./build/luma pack examples/relay.luma "$dir/dispatch.bin" "$@" >"$dir/errors" || result=$?
+    test "$result" = 2
+}
+bad_layout 0x1001 0x200000 0x1
+bad_layout 0x1000 0x200001 0x1
+bad_layout 0x1000 0x28fc 0x1
+bad_layout 0x2000 0x1000 0x1
+bad_layout 0xffffffff00 0x200000 0x1
+bad_layout 0x1000 0x1fffffffffffffc 0x1
+bad_layout 0x1000 0x200000 0x10000000000000000
+bad_layout 0x1000 0x200000 0xGG
+bad_layout 0x1000 0x200000 0x0
+bad_layout 0x1000 0x200000
+sha256sum -c <<EOF
+e288575103c9589e5d913ade26abf11a788c431e8c5c9f1b42dc181eb4d11937  $dir/dispatch.bin
+EOF
 
 # Cover aliasing, overflow, full-width masks, nesting and predication.
-cat >"$dir/edges.luma" <<'EOF'
-sub r0 x 500
-mulhi r0 r0 0xffffffff
-mul r1 r0 0xffffffff
-shr r2 r1 0
-and r2 r2 0xffffffff
-iflt x 240
-  iflt y 180
-    xor r2 r2 tick
-  end
-end
-shr r3 r1 31
-and r3 r3 3
-add r4 r2 r3
-sub r5 r4 0xffffffff
-or r6 r5 score
-out r6
+check_kernel tests/edges.luma
+sha256sum -c <<EOF
+c5c4543533db697fbcbc7ebd51aa6da4170f5cd071a4fd60843741631bb34d45  $dir/raw.bin
 EOF
-./build/luma verify "$dir/edges.luma" >"$dir/edges.log"
-grep -F 'iflt 0: 64800 / 129600' "$dir/edges.log"
-grep -F 'iflt 1: 43200 / 129600' "$dir/edges.log"
-grep -F 'bitfield extracts=1, selects=1' "$dir/edges.log"
 
 reject() {
     printf '%b\n' "$1" >"$dir/bad.luma"

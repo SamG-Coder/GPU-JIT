@@ -6,59 +6,91 @@
 .equ GY, inputs+16
 .equ SCORE, inputs+20
 .section .rodata
-actions: .asciz "play","frame","cpu","verify",""
+.ifdef WINDOWS
+.include "src/windows.S"
+.section .rodata
+actions: .asciz "probe","frame","cpu","emit","pack",""
+.else
+actions: .asciz "play","frame","cpu","emit","pack",""
+.endif
 demo: .asciz "examples/relay.luma"
 default_ppm: .asciz "frame.ppm"
-usage: .asciz "Usage: luma [play|frame|cpu|verify] [kernel.luma] [output.ppm]"
-verified: .asciz "Reference matches profiling and optimized kernels"
-mismatch: .asciz "Verification failed: pixel mismatch or compute JIT unavailable"
-no_window: .asciz "A 24-bit X11 display is required for play. Try frame for headless rendering."
+default_bin: .asciz "relay.sm120.bin"
+default_image: .asciz "relay.sm120.img"
+.ifdef WINDOWS
+usage: .asciz "Usage: luma [emit|pack|frame|cpu] [kernel.luma] [output] or luma probe"
+.else
+usage: .asciz "Usage: luma [emit|pack|frame|cpu|play] [kernel.luma] [output]"
+.endif
+report: .asciz "SM120: %u bytes, selects=%u, fused multiply-adds=%u\n"
+pack_usage: .asciz "pack kernel.luma output.img [0xIMAGE_VA 0xFRAME_VA 0xDESCRIPTOR]"
+relocated_msg: .asciz "Offline SM120 image relocated. No device submission."
+preview_msg: .asciz "CPU reference preview. Hardware submission unavailable."
 write_mode: .asciz "wb"
 ppm_header: .asciz "P6\n%u %u\n255\n"
-window_title: .asciz "Luma  /  Relay     •     Score %u     •     Move with arrows or WASD     •     Esc to exit"
-wm_delete: .asciz "WM_DELETE_WINDOW"
 .bss
 rgb: .zero PIXELS*3
-title: .zero 160
-xdisplay: .zero 8
-window: .zero 8
-gc: .zero 8
-image: .zero 8
-close_atom: .zero 8
-event: .zero 192
-screen: .zero 4
-keys: .zero 4
-scaled: .zero FRAME_BYTES*4
-now: .zero 16
-.data
-seed: .long 0x915eff1e
 
 .global main
-function main
+.text
+main:
+.ifdef WINDOWS
+    push rdi
+    push rsi
+    sub rsp, 8
+    mov edi, ecx
+    mov rsi, rdx
+    call run
+    add rsp, 8
+    pop rsi
+    pop rdi
+    ret
+.endif
+function run
     mov r12d, edi
     mov r13, rsi
-    xor ebx, ebx
+    mov ebx, 3
     mov r14d, offset demo
-    mov r15d, offset default_ppm
+    mov r15d, offset default_bin
     cmp edi, 1
     je .Lload
     mov rdi, [r13+8]
     mov esi, offset actions
     call lookup
-    cmp eax, 3
+    cmp eax, 4
     ja .Lusage
     mov ebx, eax
+    jne .Lnot_image
+    mov r15d, offset default_image
+    jmp .Largs
+.Lnot_image:
+    cmp ebx, 3
+    je .Largs
+.ifdef WINDOWS
+    test ebx, ebx
+    jnz .Limage_args
+    cmp r12d, 2
+    jne .Lusage
+    call probe
+    jmp .Lquit
+.Limage_args:
+.endif
+    mov r15d, offset default_ppm
+.Largs:
     cmp r12d, 2
     je .Lload
     mov r14, [r13+16]
     cmp r12d, 3
     je .Lload
     cmp r12d, 4
-    ja .Lusage
-    cmp ebx, 1
-    jb .Lusage
-    cmp ebx, 2
-    ja .Lusage
+    je .Loutput_path
+    cmp ebx, 4
+    jne .Lusage
+    cmp r12d, 7
+    jne .Lpack_usage
+.Loutput_path:
+    test ebx, ebx
+    jz .Lusage
     mov r15, [r13+24]
 .Lload:
     mov rdi, r14
@@ -69,74 +101,80 @@ function main
     mov dword ptr [PY], 194
     mov dword ptr [GX], 346
     mov dword ptr [GY], 160
-    cmp ebx, 2
-    je .Ldraw
-    call staging_init
-    call compute_init
-.Ldraw:
+    call reference
     test ebx, ebx
     jz .Lplay
-    call render
     cmp ebx, 3
-    je .Lverify
+    jae .Lemit
+    mov edi, offset preview_msg
+    host puts
     mov rdi, r15
     call save_ppm
-    jmp .Lcleanup
-.Lverify:
-    cmp dword ptr [promoted], 1
-    jne .Lwrong
-    call check_frame
+    jmp .Lquit
+.Lemit:
+    call compile_sm120
+    cmp ebx, 4
+    jne .Lreport
+    call build_image
+    cmp r12d, 7
+    jne .Lreport
+    lea rdi, [r13+32]
+    call relocate_image
     test eax, eax
-    jnz .Lwrong
-    mov dword ptr [TICK], 71
-    mov dword ptr [PX], 320
-    mov dword ptr [PY], 150
-    mov dword ptr [SCORE], 7
-    call render
-    cmp dword ptr [program], 0
-    je .Lwrong
-    call check_frame
-    test eax, eax
-    jnz .Lwrong
-    mov edi, offset verified
-    call puts
+    jnz .Lpack_usage
+    mov edi, offset relocated_msg
+    host puts
+.Lreport:
+    mov edi, offset report
+    mov esi, [native_size]
+    mov edx, [select_count]
+    mov ecx, [fusion_count]
     xor eax, eax
-    jmp .Lcleanup
-.Lwrong:
-    mov edi, offset mismatch
-    call puts
-    mov eax, 1
-    jmp .Lcleanup
+    host printf
+    mov rdi, r15
+    mov esi, ebx
+    call save_native
+    jmp .Lquit
 .Lplay:
+.ifdef WINDOWS
+    jmp .Lusage
+.else
+    mov edi, offset preview_msg
+    host puts
     call play
-.Lcleanup:
-    mov ebx, eax
-    call compute_close
-    call staging_close
-    mov eax, ebx
+.endif
 .Lquit:
     return
 .Lusage:
     mov edi, offset usage
-    call puts
+    host puts
+.Lpack_usage:
+    mov edi, offset pack_usage
+    host puts
     mov eax, 2
     return
 
-function check_frame
-    mov rbx, [frame]
-    mov qword ptr [frame], offset baseline
-    call reference
-    mov [frame], rbx
-    mov rdi, rbx
-    mov esi, offset baseline
-    mov edx, FRAME_BYTES
-    call memcmp
-    return
+function save_native
+    mov r12, rdi
+    mov r15d, esi
+    mov esi, offset write_mode
+    host fopen
+    test rax, rax
+    jz .Lwrite_error
+    mov rbx, rax
+    mov edi, offset native_code
+    mov esi, 1
+    mov edx, [native_size]
+    cmp r15d, 4
+    jne .Lsave_data
+    mov edi, offset launch_image
+    add edx, offset CODE_OFFSET
+    jmp .Lsave_data
 
 function save_ppm
     mov r12, rdi
     mov esi, offset write_mode
-    call fopen
+    host fopen
     test rax, rax
     jz .Lwrite_error
     mov rbx, rax
@@ -145,8 +183,8 @@ function save_ppm
     mov edx, WIDTH
     mov ecx, HEIGHT
     xor eax, eax
-    call fprintf
-    mov rsi, [frame]
+    host fprintf
+    mov esi, offset frame
     mov edi, offset rgb
     mov ecx, PIXELS
 .Lrgb:
@@ -161,21 +199,43 @@ function save_ppm
     mov edi, offset rgb
     mov esi, 3
     mov edx, PIXELS
+.Lsave_data:
+    mov r14d, edx
     mov rcx, rbx
-    call fwrite
+    host fwrite
     mov r13, rax
     mov rdi, rbx
-    call fclose
+    host fclose
     test eax, eax
     jnz .Lwrite_error
-    cmp r13, PIXELS
+    cmp r13, r14
     jne .Lwrite_error
     return
 .Lwrite_error:
     mov rdi, r12
-    call perror
+    host perror
     mov eax, 1
     return
+
+.ifndef WINDOWS
+.section .rodata
+no_window: .asciz "A 24-bit X11 display is required for play. Try frame for headless rendering."
+window_title: .asciz "Luma  /  Relay     •     Score %u     •     Move with arrows or WASD     •     Esc to exit"
+wm_delete: .asciz "WM_DELETE_WINDOW"
+.bss
+title: .zero 160
+xdisplay: .zero 8
+window: .zero 8
+gc: .zero 8
+image: .zero 8
+close_atom: .zero 8
+event: .zero 192
+screen: .zero 4
+keys: .zero 4
+scaled: .zero FRAME_BYTES*4
+now: .zero 16
+.data
+seed: .long 0x915eff1e
 
 function update_title
     mov edi, offset title
@@ -326,7 +386,7 @@ function play
     jmp .Lexit_game
 .Lsimulate:
     call step
-    call render
+    call reference
     call present
     inc dword ptr [TICK]
     call microseconds
@@ -412,7 +472,7 @@ step:
     ret
 
 function present
-    mov rsi, [frame]
+    mov esi, offset frame
     mov edi, offset scaled
     mov edx, HEIGHT
 .Lscale_row:
@@ -444,3 +504,4 @@ function present
     mov rdi, [xdisplay]
     call XFlush
     return
+.endif
