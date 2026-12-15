@@ -362,10 +362,13 @@ function compile_sm120
     add r12, STRIDE
     jmp .Llower
 .Loutput:
+    # Keep the STG address across the copy. LLVM can misassemble a
+    # subtracted label difference in the destination displacement.
+    mov rdx, rdi
     mov esi, offset exit_code
     mov ecx, offset EXIT_BYTES
     rep movsb
-    mov [rdi-EXIT_BYTES+4], r14b
+    mov [rdx+4], r14b
 .Lpad:
     mov eax, edi
     sub eax, offset native_code

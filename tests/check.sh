@@ -44,25 +44,10 @@ e288575103c9589e5d913ade26abf11a788c431e8c5c9f1b42dc181eb4d11937  $dir/dispatch.
 EOF
 
 # Cover aliasing, overflow, full-width masks, nesting and predication.
-cat >"$dir/edges.luma" <<'EOF'
-sub r0 x 500
-mulhi r0 r0 0xffffffff
-mul r1 r0 0xffffffff
-shr r2 r1 0
-and r2 r2 0xffffffff
-iflt x 240
-  iflt y 180
-    xor r2 r2 tick
-  end
-end
-shr r3 r1 31
-and r3 r3 3
-add r4 r2 r3
-sub r5 r4 0xffffffff
-or r6 r5 score
-out r6
+check_kernel tests/edges.luma
+sha256sum -c <<EOF
+c5c4543533db697fbcbc7ebd51aa6da4170f5cd071a4fd60843741631bb34d45  $dir/raw.bin
 EOF
-check_kernel "$dir/edges.luma"
 
 reject() {
     printf '%b\n' "$1" >"$dir/bad.luma"

@@ -15,6 +15,15 @@ try {
         Write-Host "$mode SHA256 $hash"
     }
 
+    # Relay outputs r0, so it cannot detect a missing STG source register patch.
+    & ./build/luma.exe emit tests/edges.luma build/edges.emit
+    if ($LASTEXITCODE -ne 0) { throw "Edge kernel failed with exit $LASTEXITCODE" }
+    $hash = (Get-FileHash build/edges.emit -Algorithm SHA256).Hash
+    if ($hash -ne 'c5c4543533db697fbcbc7ebd51aa6da4170f5cd071a4fd60843741631bb34d45') {
+        throw "Edge kernel (out r6) hash mismatch $hash"
+    }
+    Write-Host "Edge kernel (out r6) SHA256 $hash"
+
     & ./build/luma.exe pack examples/relay.luma build/relay.dispatch '0x1234567800' '0x100001000000' '0x0123456789abcdef'
     if ($LASTEXITCODE -ne 0) { throw "Relocation failed with exit $LASTEXITCODE" }
     $hash = (Get-FileHash build/relay.dispatch -Algorithm SHA256).Hash
